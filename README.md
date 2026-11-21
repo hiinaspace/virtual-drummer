@@ -3,18 +3,22 @@
 A virtual live drummer for Bitwig: a CLAP note-effect plugin that listens to a keyboard
 (piano, left-hand bass, pads on channel 10) and plays General MIDI drums on its own clock.
 
-**Round 0 (this state) proves plumbing only.** On transport start it takes the host tempo and
-bar position once, then runs its own free clock and plays a kick (GM 36, channel 10) on every
-beat plus one deliberately off-grid closed hat (GM 42, 2.37 beats into each bar), and stops
-when the transport stops. It logs everything it hears to a file. No drum patterns, tempo
-tracking or styles yet.
+**Round 1 (this state): it follows you.** On transport start it takes the host tempo and bar
+position, then runs its own clock and bends it toward what you play (`drummer::tracker`, see
+[docs/tracker.md](docs/tracker.md)). Bass below the split key carries the time, piano above it
+helps, and pads on channel 10 are ignored for now. It plays a kick on every beat and a closed
+hat on the off-beat. When you stop, or play so erratically that there is no tempo, it goes
+silent. It comes back in on a downbeat once it hears a steady tempo again. The DAW grid
+never changes. There are no drum patterns, styles, energy mapping or cue handling yet.
 
 ## Layout
 
 | crate | what |
 |---|---|
-| `crates/drummer` | pure library (no deps): `Engine` (clock plus sorted event queue in sample time), `Drummer` (transport latch), `classify` (cue/bass/piano) |
-| `crates/drumrender` | CLI: replay a MIDI file or a plugin input log through the same `Drummer`, write drum MIDI, print a summary |
+| `crates/drummer` | pure library (no deps): `tracker` (beat tracker), `Engine` (tracker clock plus sorted event queue in sample time), `Drummer` (transport latch), `classify` (cue/bass/piano) |
+| `crates/drumrender` | CLI: replay a MIDI file or a plugin input log through the same `Drummer`, write drum MIDI, print a summary; `drumeval`, the batch runner for the evaluation |
+| `eval/` | tracker evaluation: player simulator, scorer, report and plots ([docs/eval.md](docs/eval.md)) |
+| `corpus/` | S's session logs used as real test data |
 | `crates/plugin` | `virtual-drummer`, the nice-plug 0.4.2 CLAP shell, the input logger, and a headless CLAP host test |
 | `xtask` | nice-plug bundler |
 
@@ -53,25 +57,35 @@ ignored variant tests the built bundle:
 
 ## Try it in Bitwig (checklist for S)
 
-1. `scripts/bundle.sh`, restart Bitwig or rescan so "Virtual Drummer" appears (note effect).
-2. New instrument track with a GM drum instrument. Put **Virtual Drummer before the
+1. `scripts/bundle.sh`, then restart Bitwig or rescan so "Virtual Drummer" appears as a note
+   effect.
+2. Create an instrument track with a GM drum instrument. Put **Virtual Drummer before the
    instrument**. Set the track's input to your keyboard, all channels. Input notes are not
-   forwarded, so the drum instrument only hears the plugin.
-3. Press play (with or without count-in). Expect: after any count-in, a kick on every beat at
-   the project tempo, and an off-beat closed hat once per bar (about 2.4 beats in). Stop:
-   everything stops. Kicks keep their own spacing if you change the project tempo while
-   playing (the grid is not followed).
-4. Play keys and pads (pads on channel 10). Nothing sounds yet; they are only logged.
-5. **Energy**: right-click the Energy knob and map it to a modulator or automation lane.
-   Higher energy means louder hits. **Split key**: notes below it count as bass, others as piano
-   (default 60). **Enabled** off silences it.
-6. The log: `~/.local/state/virtual-drummer/session-<UTC time>.jsonl` (or under
-   `$XDG_STATE_HOME`). One file per plugin activation, created on the first event (an idle
-   plugin writes nothing). Check that pad notes show `"channel":9`, `"role":"cue"`, that
-   `transport` lines show `"preroll":true` during the count-in, and what `pos_beats` does there.
-7. Things I could not check: does the plugin get `process()` calls with the transport stopped
-   (it declares no audio ports); does Bitwig pass the pre-roll flag or negative positions in a
-   count-in; does the note output reach the instrument; do channel numbers and CC64 arrive.
+   forwarded.
+3. Press play and start playing: walking bass with the left hand, comping with the right. On
+   play, expect a kick on every beat and a hat on the off-beat at the project tempo. Then:
+   - **Settle at a slower or faster tempo**: the drummer should be with you within a few
+     bars.
+   - **Rush for a bar and come back**: it should lean a little, not jump.
+   - **Stop playing**: it goes quiet after about 6 beats.
+   - **Play nonsense for a few bars**: it should go quiet. Then play steadily, at any tempo:
+     it should come back in on a downbeat within a few bars.
+4. **Follow** (0–100%, default 50%): 0 holds its tempo and only nudges, 100% follows closely.
+   Try 25% and 75% on the same playing.
+5. **Swing** (0.50–0.75, default 0.60): where the hat sits between beats. 0.5 is straight,
+   0.67 is triplet swing.
+6. **Energy** sets hit loudness. **Split key** (default 60) is the bass/piano boundary.
+   **Enabled** off silences it.
+7. The log: `~/.local/state/virtual-drummer/session-<UTC time>.jsonl`. It now also has a `beat`
+   line per drummer beat (period, the player period it hears, phase error, confidence, state,
+   audible) and a `state` line per transition (`locked`, `searching`, `lost`, `reacquiring`).
+   Keep the logs of takes where it misbehaved. `drumrender` replays a log bit-exactly, and the
+   log can be added to `corpus/` as a test.
+8. What to judge by ear:
+   - Does 50% feel like "holds it but listens"?
+   - Is going quiet after 6 beats of silence what you want, or should it keep playing alone?
+   - Does it give up too easily when you play loosely, or not easily enough?
+   - Does the re-entry land on your bar 1?
 
 ## Input log format
 
@@ -79,7 +93,9 @@ JSON lines, `sample` counted from plugin activation (one counter across stops), 
 zero-based. Types: `session` (sample_rate), `note_on`/`note_off` (channel, key, velocity,
 role), `cc` (channel, cc, value 0..1), `transport` (playing, preroll, tempo, pos_beats,
 bar_start_beats, bar, sig; logged on change and every 0.25 s while playing), `params` (energy,
-split_key, enabled), `out_note_on`/`out_note_off` (what the plugin emitted), `dropped`.
+split_key, enabled, follow, swing), `out_note_on`/`out_note_off` (what the plugin emitted), `beat` (one per
+tracker beat: index, bar_pos, state, audible, period_s, player_period_s, phase_err_s, conf),
+`state` (tracker transitions: from, state), `reset`, `dropped`.
 The audio thread only pushes into an `rtrb` ring; a background thread writes the file.
 
 ## drumrender
@@ -94,3 +110,17 @@ does); for a MIDI file it simulates a constant-tempo transport with an optional 
 (first tempo of the file, or `--tempo`). `--block`, `--sr`, `--split`, `--energy` are
 options. It prints input counts by role, the latched tempo, kick spacing and where the first
 hat falls.
+
+## Tracker evaluation
+
+```sh
+cc-dev exec -s -- eval/run.sh --split all </dev/null    # ~25 s plus plots; writes eval/out/
+```
+
+It simulates players across eight scenarios, several seeds, jitter levels and Follow settings.
+It runs the tracker and two baselines (a free clock and a naive follower), replays S's
+session log from the right and from wrong priors, and runs the steadiest ASAP piano
+performances. It writes `eval/out/report.md`, `results.json` and `plots/`. The tune seeds
+(0–9) and the held-out seeds (100–109) are reported separately. Metrics and targets are in
+[docs/eval.md](docs/eval.md).
+
