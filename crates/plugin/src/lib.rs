@@ -3,16 +3,24 @@
 //! One note input, one note output. Input notes are logged and not forwarded (channel 10 is
 //! cues; other notes are bass or piano by the split key). When the host transport starts
 //! playing (after any pre-roll) the drummer takes host tempo and bar phase once, then runs its
-//! own clock and emits General MIDI drums on channel 10 until the transport stops.
+//! own clock, bent toward the bass and piano onsets by the tracker (`Follow` sets how much),
+//! and emits General MIDI drums on channel 10 while the tracker is locked, until the
+//! transport stops. Tracker beats and state changes are logged so a take can be replayed.
 
 use std::sync::Arc;
 
-use drummer::{Drummer, NoteEvent as DrumNote, Role, TransportSnap, classify};
+use drummer::{
+    Controls, Drummer, NoteEvent as DrumNote, Onset, Output, Role, TrackerEvent, TransportSnap,
+    classify,
+};
 use nice_plug::midi::{Channel, Key, VoiceID};
 use nice_plug::prelude::*;
 
 pub mod logger;
-use logger::{InputLogger, Kind, NO_SNAP, Record, Snap};
+use logger::{InputLogger, Kind, NO_SNAP, NO_TRK, Record, Snap, Trk};
+
+/// Onsets kept per block (more are dropped from tracking, still logged).
+const MAX_ONSETS: usize = 512;
 
 #[derive(Params)]
 pub struct DrummerParams {
@@ -24,6 +32,12 @@ pub struct DrummerParams {
     pub split_key: IntParam,
     #[id = "enabled"]
     pub enabled: BoolParam,
+    /// 0 = hold my tempo, 1 = follow the player closely.
+    #[id = "follow"]
+    pub follow: FloatParam,
+    /// Off-beat hat position: 50 % straight, about 60-67 % swung.
+    #[id = "swing"]
+    pub swing: FloatParam,
 }
 
 impl Default for DrummerParams {
@@ -35,11 +49,34 @@ impl Default for DrummerParams {
                 .with_string_to_value(formatters::s2v_f32_percentage()),
             split_key: IntParam::new("Split key", 60, IntRange::Linear { min: 0, max: 127 }),
             enabled: BoolParam::new("Enabled", true),
+            follow: FloatParam::new("Follow", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_unit(" %")
+                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_string_to_value(formatters::s2v_f32_percentage()),
+            swing: FloatParam::new(
+                "Swing",
+                0.6,
+                FloatRange::Linear {
+                    min: 0.5,
+                    max: 0.75,
+                },
+            )
+            .with_unit(" %")
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
         }
     }
 }
 
-type LastKey = (bool, u8, i64, i32, i32);
+type LastKey = (bool, u8, i64, i32, i32, bool);
+type LastParams = (u32, u8, bool, u32, u32);
+
+const NO_ONSET: Onset = Onset {
+    sample: 0,
+    role: Role::Bass,
+    key: 0,
+    velocity: 0.0,
+};
 
 pub struct VirtualDrummer {
     params: Arc<DrummerParams>,
@@ -49,8 +86,9 @@ pub struct VirtualDrummer {
     sample_time: u64,
     last_key: LastKey,
     next_periodic: u64,
-    last_params: Option<(u32, u8, bool)>,
+    last_params: Option<LastParams>,
     logged_any: bool,
+    onsets: Box<[Onset; MAX_ONSETS]>,
 }
 
 impl Default for VirtualDrummer {
@@ -61,10 +99,11 @@ impl Default for VirtualDrummer {
             logger: None,
             sample_rate: 48_000.0,
             sample_time: 0,
-            last_key: (false, 2, 0, 0, 0),
+            last_key: (false, 2, 0, 0, 0, false),
             next_periodic: 0,
             last_params: None,
             logged_any: false,
+            onsets: Box::new([NO_ONSET; MAX_ONSETS]),
         }
     }
 }
@@ -158,7 +197,7 @@ impl Plugin for VirtualDrummer {
         self.sample_rate = buffer_config.sample_rate;
         self.drummer = Drummer::new(buffer_config.sample_rate as f64);
         self.sample_time = 0;
-        self.last_key = (false, 2, 0, 0, 0);
+        self.last_key = (false, 2, 0, 0, 0, false);
         self.next_periodic = 0;
         self.last_params = None;
         self.logged_any = false;
@@ -176,6 +215,20 @@ impl Plugin for VirtualDrummer {
     fn reset(&mut self) {
         let t = self.sample_time;
         self.drummer.engine.stop(t);
+        // Force a transport line on the next block: the drummer re-latches there.
+        self.last_key.1 = u8::MAX;
+        self.push(Record {
+            kind: Kind::Reset,
+            channel: 0,
+            number: 0,
+            value: 0.0,
+            role: 0,
+            sample: t,
+            mono_ns: self.logger.as_ref().map_or(0, |l| l.now_ns()),
+            snap: NO_SNAP,
+            trk: NO_TRK,
+            extra: [0.0; 2],
+        });
     }
 
     fn process(
@@ -190,6 +243,9 @@ impl Plugin for VirtualDrummer {
         let split = self.params.split_key.value().clamp(0, 127) as u8;
         let enabled = self.params.enabled.value();
         let energy = self.params.energy.value();
+        let follow = self.params.follow.value();
+        let swing = self.params.swing.value();
+        let mut n_onsets = 0usize;
 
         // Input: classify and log; nothing is forwarded.
         while let Some(ev) = context.next_event() {
@@ -236,15 +292,31 @@ impl Plugin for VirtualDrummer {
                 } => (Kind::Cc, channel, cc, value, timing, 0),
                 _ => continue,
             };
+            let sample = block_start + timing as u64;
+            if kind == Kind::NoteOn && role != role_code(Role::Cue) && n_onsets < MAX_ONSETS {
+                self.onsets[n_onsets] = Onset {
+                    sample,
+                    role: if role == role_code(Role::Bass) {
+                        Role::Bass
+                    } else {
+                        Role::Piano
+                    },
+                    key: number,
+                    velocity: value,
+                };
+                n_onsets += 1;
+            }
             self.push(Record {
                 kind,
                 channel,
                 number,
                 value,
                 role,
-                sample: block_start + timing as u64,
+                sample,
                 mono_ns,
                 snap: NO_SNAP,
+                trk: NO_TRK,
+                extra: [0.0; 2],
             });
         }
 
@@ -261,6 +333,8 @@ impl Plugin for VirtualDrummer {
             snap.tempo.map_or(0, |t| (t * 100.0).round() as i64),
             snap.sig_num.unwrap_or(0),
             snap.sig_den.unwrap_or(0),
+            // Logged when the drummer would latch or unlatch, so replay latches on this sample.
+            snap.running(),
         );
         let was_playing = self.last_key.0;
         let changed = key != self.last_key && (snap.playing || was_playing);
@@ -278,11 +352,19 @@ impl Plugin for VirtualDrummer {
                 sample: block_start,
                 mono_ns,
                 snap: s,
+                trk: NO_TRK,
+                extra: [0.0; 2],
             });
         }
 
         // Parameters: logged when changed, but never the first thing in an idle session.
-        let cur = (energy.to_bits(), split, enabled);
+        let cur = (
+            energy.to_bits(),
+            split,
+            enabled,
+            follow.to_bits(),
+            swing.to_bits(),
+        );
         if Some(cur) != self.last_params && self.logged_any {
             self.last_params = Some(cur);
             self.push(Record {
@@ -294,50 +376,108 @@ impl Plugin for VirtualDrummer {
                 sample: block_start,
                 mono_ns,
                 snap: NO_SNAP,
+                trk: NO_TRK,
+                extra: [follow, swing],
             });
         }
 
         // Output.
         let Self {
-            drummer, logger, ..
+            drummer,
+            logger,
+            onsets,
+            ..
         } = self;
-        drummer.process(&snap, enabled, energy, block_start, n, |e: DrumNote| {
-            let timing =
-                (e.sample.saturating_sub(block_start) as u32).min(n.saturating_sub(1) as u32);
-            let channel = Channel::Number(e.channel);
-            let key = Key::Number(e.key);
-            let ev = if e.on {
-                NoteEvent::NoteOn {
-                    timing,
-                    voice_id: VoiceID::Wildcard,
-                    channel,
-                    key,
-                    velocity: e.velocity,
+        let ctl = Controls {
+            enabled,
+            energy,
+            follow,
+            swing,
+        };
+        let ons = &onsets[..n_onsets];
+        drummer.process(&snap, &ctl, block_start, n, ons, |out: Output| match out {
+            Output::Note(e) => {
+                let e: DrumNote = e;
+                let timing =
+                    (e.sample.saturating_sub(block_start) as u32).min(n.saturating_sub(1) as u32);
+                let channel = Channel::Number(e.channel);
+                let key = Key::Number(e.key);
+                let ev = if e.on {
+                    NoteEvent::NoteOn {
+                        timing,
+                        voice_id: VoiceID::Wildcard,
+                        channel,
+                        key,
+                        velocity: e.velocity,
+                    }
+                } else {
+                    NoteEvent::NoteOff {
+                        timing,
+                        voice_id: VoiceID::Wildcard,
+                        channel,
+                        key,
+                        velocity: 0.0,
+                    }
+                };
+                let _ = context.try_send_event(ev);
+                if let Some(l) = logger.as_mut() {
+                    l.push(Record {
+                        kind: if e.on {
+                            Kind::OutNoteOn
+                        } else {
+                            Kind::OutNoteOff
+                        },
+                        channel: e.channel,
+                        number: e.key,
+                        value: e.velocity,
+                        role: 0,
+                        sample: block_start + timing as u64,
+                        mono_ns,
+                        snap: NO_SNAP,
+                        trk: NO_TRK,
+                        extra: [0.0; 2],
+                    });
                 }
-            } else {
-                NoteEvent::NoteOff {
-                    timing,
-                    voice_id: VoiceID::Wildcard,
-                    channel,
-                    key,
-                    velocity: 0.0,
-                }
-            };
-            let _ = context.try_send_event(ev);
-            if let Some(l) = logger.as_mut() {
+            }
+            Output::Track(t) => {
+                let Some(l) = logger.as_mut() else { return };
+                let (kind, sample, trk) = match t {
+                    TrackerEvent::Beat(b) => (
+                        Kind::Beat,
+                        b.sample,
+                        Trk {
+                            index: b.index,
+                            bar_pos: b.bar_pos,
+                            state: b.state.code(),
+                            from: b.state.code(),
+                            audible: b.audible,
+                            period_s: b.period_s,
+                            player_period_s: b.player_period_s,
+                            phase_err_s: b.phase_err_s,
+                            conf: b.confidence,
+                        },
+                    ),
+                    TrackerEvent::State { sample, from, to } => (
+                        Kind::State,
+                        sample,
+                        Trk {
+                            state: to.code(),
+                            from: from.code(),
+                            ..NO_TRK
+                        },
+                    ),
+                };
                 l.push(Record {
-                    kind: if e.on {
-                        Kind::OutNoteOn
-                    } else {
-                        Kind::OutNoteOff
-                    },
-                    channel: e.channel,
-                    number: e.key,
-                    value: e.velocity,
+                    kind,
+                    channel: 0,
+                    number: 0,
+                    value: 0.0,
                     role: 0,
-                    sample: block_start + timing as u64,
+                    sample,
                     mono_ns,
                     snap: NO_SNAP,
+                    trk,
+                    extra: [0.0; 2],
                 });
             }
         });
@@ -360,6 +500,8 @@ impl ClapPlugin for VirtualDrummer {
         context.add_section("Virtual Drummer", |section| {
             section.add_page("Drummer", |page| {
                 page.add_param(&p.energy);
+                page.add_param(&p.follow);
+                page.add_param(&p.swing);
                 page.add_param(&p.split_key);
                 page.add_param(&p.enabled);
             });

@@ -907,6 +907,7 @@ version = "0.1.0"
 dependencies = [
  "clap-sys",
  "drummer",
+ "drumrender",
  "libloading",
  "nice-plug",
  "rtrb",

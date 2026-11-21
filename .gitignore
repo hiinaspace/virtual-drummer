@@ -5,3 +5,5 @@ __pycache__/
 *.clap
 .ruff_cache/
 .cc-dev/
+/eval/out/
+/eval/data/

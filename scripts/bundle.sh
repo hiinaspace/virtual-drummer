@@ -12,4 +12,8 @@ cc-dev fetch target/bundled/virtual-drummer-sys.clap </dev/null
 mkdir -p ~/.clap
 cp .cc-dev/virtual-drummer-sys.clap ~/.clap/virtual-drummer.clap
 ldd ~/.clap/virtual-drummer.clap
-clap-validator validate ~/.clap/virtual-drummer.clap | tail -1
+# The validator activates the plugin dozens of times with random input; keep those session logs
+# out of the real state dir (~/.local/state/virtual-drummer).
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+XDG_STATE_HOME="$scratch" clap-validator validate ~/.clap/virtual-drummer.clap | tail -1

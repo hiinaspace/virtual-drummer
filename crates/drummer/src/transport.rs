@@ -3,7 +3,8 @@
 //! Shared by the plugin and by `drumrender`, so offline replay does exactly what the plugin
 //! does.
 
-use crate::engine::{Engine, NoteEvent};
+use crate::engine::{Engine, Output};
+use crate::tracker::{Gains, Onset, TrackerConfig};
 
 /// What the drummer needs from the host transport, one snapshot per block.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -47,32 +48,74 @@ impl TransportSnap {
     }
 }
 
+/// Per-block plugin parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Controls {
+    pub enabled: bool,
+    pub energy: f32,
+    /// 0 = hold my tempo, 1 = follow closely.
+    pub follow: f32,
+    /// Hat position in the beat: 0.5 straight .. 0.75.
+    pub swing: f32,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Controls {
+            enabled: true,
+            energy: 0.5,
+            follow: 0.5,
+            swing: 0.5,
+        }
+    }
+}
+
 pub struct Drummer {
     pub engine: Engine,
     /// Tempo taken at the last latch (for logs and summaries).
     pub latched_tempo: Option<f64>,
+    last_follow: Option<u32>,
+    /// Gains override (evaluation only): when set, `Controls::follow` is ignored.
+    fixed_gains: Option<Gains>,
 }
 
 impl Drummer {
     pub fn new(sample_rate: f64) -> Self {
+        Self::with_config(sample_rate, TrackerConfig::default())
+    }
+
+    pub fn with_config(sample_rate: f64, cfg: TrackerConfig) -> Self {
         Self {
-            engine: Engine::new(sample_rate),
+            engine: Engine::with_config(sample_rate, cfg),
             latched_tempo: None,
+            last_follow: None,
+            fixed_gains: None,
         }
+    }
+
+    /// Use these gains whatever the Follow control says (evaluation of broken trackers).
+    pub fn fix_gains(&mut self, g: Gains) {
+        self.fixed_gains = Some(g);
+        self.engine.set_gains(g);
     }
 
     /// Process one block. When the transport starts running (after pre-roll) the host tempo and
     /// bar phase are read once; after that the transport is only watched for stopping.
+    /// `onsets` are this block's tracking inputs, sorted by sample.
     pub fn process(
         &mut self,
         snap: &TransportSnap,
-        enabled: bool,
-        energy: f32,
+        ctl: &Controls,
         block_start: u64,
         len: usize,
-        emit: impl FnMut(NoteEvent),
+        onsets: &[Onset],
+        emit: impl FnMut(Output),
     ) {
-        let want = enabled && snap.running();
+        if self.fixed_gains.is_none() && self.last_follow != Some(ctl.follow.to_bits()) {
+            self.last_follow = Some(ctl.follow.to_bits());
+            self.engine.set_gains(Gains::from_follow(ctl.follow as f64));
+        }
+        let want = ctl.enabled && snap.running();
         if want && !self.engine.is_running() {
             let tempo = snap.tempo.unwrap_or(DEFAULT_TEMPO);
             self.latched_tempo = Some(tempo);
@@ -81,14 +124,16 @@ impl Drummer {
         } else if !want && self.engine.is_running() {
             self.engine.stop(block_start);
         }
-        self.engine.set_energy(energy);
-        self.engine.process(block_start, len, emit);
+        self.engine.set_energy(ctl.energy);
+        self.engine.set_swing(ctl.swing);
+        self.engine.process(block_start, len, onsets, emit);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::NoteEvent;
     use crate::{HAT, KICK};
 
     fn playing(pos: f64) -> TransportSnap {
@@ -105,7 +150,11 @@ mod tests {
 
     fn run(d: &mut Drummer, snap: &TransportSnap, start: u64, len: usize) -> Vec<NoteEvent> {
         let mut v = Vec::new();
-        d.process(snap, true, 0.5, start, len, |e| v.push(e));
+        d.process(snap, &Controls::default(), start, len, &[], |e| {
+            if let Output::Note(n) = e {
+                v.push(n)
+            }
+        });
         v
     }
 
@@ -151,7 +200,11 @@ mod tests {
         let mut d = Drummer::new(48_000.0);
         assert!(run(&mut d, &TransportSnap::default(), 0, 48_000).is_empty());
         let mut v = Vec::new();
-        d.process(&playing(0.0), false, 0.5, 0, 48_000, |e| v.push(e));
+        let off = Controls {
+            enabled: false,
+            ..Controls::default()
+        };
+        d.process(&playing(0.0), &off, 0, 48_000, &[], |e| v.push(e));
         assert!(v.is_empty());
         let v = run(&mut d, &playing(0.0), 48_000, 48_000);
         assert!(v.iter().any(|e| e.key == HAT || e.key == KICK));

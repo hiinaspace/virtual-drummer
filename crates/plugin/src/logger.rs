@@ -7,7 +7,8 @@
 //! plugin writes nothing. The audio thread never allocates, locks or does I/O.
 //!
 //! Line types: `session`, `note_on`, `note_off`, `cc`, `transport`, `params`, `out_note_on`,
-//! `out_note_off`, `dropped`. `sample` counts from plugin activation; channels are zero-based
+//! `out_note_off`, `beat` (one per tracker beat), `state` (tracker transitions), `reset`,
+//! `dropped`. `sample` counts from plugin activation; channels are zero-based
 //! (drums = 9).
 
 use std::fs::{File, OpenOptions};
@@ -29,7 +30,37 @@ pub enum Kind {
     Params,
     OutNoteOn,
     OutNoteOff,
+    Beat,
+    State,
+    Reset,
 }
+
+/// Tracker fields of `beat` / `state` records.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trk {
+    pub index: i64,
+    pub bar_pos: u32,
+    /// `TrackState::code`; for `State` records `state` is the new state.
+    pub state: u8,
+    pub from: u8,
+    pub audible: bool,
+    pub period_s: f64,
+    pub player_period_s: f64,
+    pub phase_err_s: f64,
+    pub conf: f32,
+}
+
+pub const NO_TRK: Trk = Trk {
+    index: 0,
+    bar_pos: 0,
+    state: 0,
+    from: 0,
+    audible: false,
+    period_s: f64::NAN,
+    player_period_s: f64::NAN,
+    phase_err_s: f64::NAN,
+    conf: 0.0,
+};
 
 /// Transport fields of a `transport` record; `NAN` / `i32::MIN` / `2` mean "host gave none".
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +104,9 @@ pub struct Record {
     /// Monotonic nanoseconds since the logger started (taken at the start of the block).
     pub mono_ns: u64,
     pub snap: Snap,
+    pub trk: Trk,
+    /// `Params`: Follow and Swing.
+    pub extra: [f32; 2],
 }
 
 struct Shared {
@@ -187,6 +221,10 @@ fn f64_json(v: f64) -> String {
     }
 }
 
+fn state_name(c: u8) -> &'static str {
+    drummer::TrackState::from_code(c).as_str()
+}
+
 pub fn record_json(r: &Record) -> String {
     let v = if r.value.is_finite() { r.value } else { 0.0 };
     let tail = format!("\"sample\":{},\"mono_ns\":{}", r.sample, r.mono_ns);
@@ -224,10 +262,32 @@ pub fn record_json(r: &Record) -> String {
             r.channel, r.number
         ),
         Kind::Params => format!(
-            "{{\"type\":\"params\",\"energy\":{v},\"split_key\":{},\"enabled\":{},{tail}}}",
+            "{{\"type\":\"params\",\"energy\":{v},\"split_key\":{},\"enabled\":{},\"follow\":{},\"swing\":{},{tail}}}",
             r.number,
-            r.channel != 0
+            r.channel != 0,
+            r.extra[0],
+            r.extra[1]
         ),
+        Kind::Beat => {
+            let k = &r.trk;
+            format!(
+                "{{\"type\":\"beat\",\"index\":{},\"bar_pos\":{},\"state\":\"{}\",\"audible\":{},\"period_s\":{},\"player_period_s\":{},\"phase_err_ms\":{},\"conf\":{},{tail}}}",
+                k.index,
+                k.bar_pos,
+                state_name(k.state),
+                k.audible,
+                f64_json(k.period_s),
+                f64_json(k.player_period_s),
+                f64_json((k.phase_err_s * 1e6).round() / 1e3),
+                k.conf
+            )
+        }
+        Kind::State => format!(
+            "{{\"type\":\"state\",\"from\":\"{}\",\"to\":\"{}\",{tail}}}",
+            state_name(r.trk.from),
+            state_name(r.trk.state)
+        ),
+        Kind::Reset => format!("{{\"type\":\"reset\",{tail}}}"),
         Kind::Transport => {
             let s = &r.snap;
             let preroll = match s.preroll {
@@ -344,6 +404,8 @@ mod tests {
             sample,
             mono_ns: 7,
             snap: NO_SNAP,
+            trk: NO_TRK,
+            extra: [0.0; 2],
         }
     }
 

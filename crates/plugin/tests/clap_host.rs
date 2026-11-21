@@ -5,8 +5,12 @@
 //!   blocks 0..4    transport stopped; input notes and a CC arrive
 //!   blocks 5..9    count-in: playing + pre-roll flag, negative song position
 //!   block 10       playing at beat 1.5 of the bar (sample 2560): the drummer latches here
+//!   beats 1..4     bass notes 300 samples behind the drummer's beats (the tracker follows)
 //!   sample 80000   Energy automated to 1.0
 //!   block 550      transport stops (sample 140800); a pad arrives while stopped
+//!
+//! The log the plugin writes is then replayed through `drumrender` (the offline path) and must
+//! reproduce the plugin's output notes and tracker beats exactly, at several block sizes.
 //!
 //! `linked_plugin_through_clap_abi` uses the plugin linked into this binary.
 //! `bundle_through_clap_abi` (ignored) dlopens a built bundle:
@@ -277,11 +281,18 @@ fn script(energy_id: u32) -> Vec<(u64, Ev)> {
         (700, note(true, 9, 36, 0.9)),  // pad: cue
         (1000, note(true, 0, 40, 0.8)), // below the split key: bass
         (1010, note(false, 0, 40, 0.5)),
-        (1100, note(true, 0, 72, 0.7)),   // above: piano
-        (1200, midi([0xB0, 64, 127])),    // CC64
-        (50_000, note(true, 0, 41, 0.6)), // bass while playing
-        (50_100, note(false, 0, 41, 0.5)),
-        (80_000, param(energy_id, 1.0)),   // Energy automation
+        (1100, note(true, 0, 72, 0.7)), // above: piano
+        (1200, midi([0xB0, 64, 127])),  // CC64
+        // Bass on beats 1..4 after the latch, a little behind the drummer.
+        (START + SPB / 2 + SPB + 300, note(true, 0, 41, 0.6)),
+        (START + SPB / 2 + SPB + 2300, note(false, 0, 41, 0.5)),
+        (START + SPB / 2 + 2 * SPB + 300, note(true, 0, 43, 0.6)),
+        (START + SPB / 2 + 2 * SPB + 2300, note(false, 0, 43, 0.5)),
+        (80_000, param(energy_id, 1.0)), // Energy automation
+        (START + SPB / 2 + 3 * SPB + 300, note(true, 0, 45, 0.6)),
+        (START + SPB / 2 + 3 * SPB + 2300, note(false, 0, 45, 0.5)),
+        (START + SPB / 2 + 4 * SPB + 300, note(true, 0, 47, 0.6)),
+        (START + SPB / 2 + 4 * SPB + 2300, note(false, 0, 47, 0.5)),
         (150_000, note(true, 9, 38, 1.0)), // pad while stopped
     ]
 }
@@ -326,13 +337,13 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
         assert!(!plugin.is_null());
         assert!(((*plugin).init.unwrap())(plugin));
 
-        // Parameters: Energy, Split key, Enabled.
+        // Parameters: Energy, Follow, Swing, Split key, Enabled.
         let params: *const clap_plugin_params = ext(plugin, CLAP_EXT_PARAMS);
         assert!(!params.is_null());
-        assert_eq!(((*params).count.unwrap())(plugin), 3);
+        assert_eq!(((*params).count.unwrap())(plugin), 5);
         let mut energy_id = None;
         let mut names = Vec::new();
-        for i in 0..3 {
+        for i in 0..5 {
             let mut info: clap_param_info = std::mem::zeroed();
             assert!(((*params).get_info.unwrap())(plugin, i, &mut info));
             let name = cstr(&info.name);
@@ -347,10 +358,17 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
                     "Energy must be automatable"
                 );
             }
+            if name == "Follow" {
+                assert_eq!(
+                    (info.min_value, info.max_value, info.default_value),
+                    (0.0, 1.0, 0.5)
+                );
+                assert!(info.flags & CLAP_PARAM_IS_AUTOMATABLE != 0);
+            }
             names.push(name);
         }
         names.sort();
-        assert_eq!(names, ["Enabled", "Energy", "Split key"]);
+        assert_eq!(names, ["Enabled", "Energy", "Follow", "Split key", "Swing"]);
         let energy_id = energy_id.expect("no Energy parameter");
 
         // Ports: one note in, one note out, no audio.
@@ -454,27 +472,45 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
 fn check_output(out: &[Out]) {
     eprintln!("captured {} output events", out.len());
     // Kicks: every beat from the first beat boundary after the latch (bar position 1.5 at
-    // sample 2560, so beat 2.0 is 12000 samples later), spaced by the START tempo even though
-    // the host tempo changed to 150 at sample 70000.
+    // sample 2560, so beat 2.0 is 12000 samples later). The host tempo changes to 150 at sample
+    // 70000 and the drummer ignores it; the bass, 300 samples behind, bends it a little later.
     let kicks = ons(out, 36);
     let got: Vec<u64> = kicks.iter().map(|e| e.sample).collect();
     let first = START + SPB / 2;
-    let want: Vec<u64> = (0..6).map(|i| first + i * SPB).collect();
-    assert_eq!(got, want, "kick samples");
-    assert!(kicks.iter().all(|e| e.channel == 9 && e.note_id == -1));
-    // The off-grid ghost: bar beat 2.37, i.e. 0.87 beats after the latch -> 23440, then +4 beats.
-    let hats = ons(out, 42);
-    let got: Vec<u64> = hats.iter().map(|e| e.sample).collect();
-    assert_eq!(got, vec![23_440, 119_440], "ghost samples");
-    for h in &hats {
-        assert!(h.channel == 9);
-        // Not on any 16th-note line of the start tempo (6000 samples), measured from a kick.
-        let r = ((h.sample - first) % (SPB / 4)) as f64 / (SPB / 4) as f64;
+    assert_eq!(got.len(), 6, "kick samples {got:?}");
+    assert_eq!(&got[..2], &[first, first + SPB], "kick samples {got:?}");
+    for (i, w) in got.windows(2).enumerate() {
+        let d = w[1] as i64 - w[0] as i64;
         assert!(
-            r > 0.05 && r < 0.95,
-            "ghost at {} sits on the grid",
-            h.sample
+            (d - SPB as i64).abs() < 400,
+            "kick interval {i}: {d} ({got:?})"
         );
+    }
+    // Followed the late bass (300 samples behind the free clock): the last kicks are later
+    // than the free clock and within 300 samples (6 ms) of where the bass sits. A few samples
+    // past the bass is expected: the filter reads part of the constant offset as a slower
+    // period until the bass stops.
+    let lag = got[5] as i64 - (first + 5 * SPB) as i64;
+    assert!(lag > 150 && lag < 600, "lag {lag} ({got:?})");
+    assert!(kicks.iter().all(|e| e.channel == 9 && e.note_id == -1));
+    // Hats on the swung off-beat (default Swing 0.6 of the drummer's beat) after each kick that
+    // has one before the stop.
+    let hats = ons(out, 42);
+    assert_eq!(
+        hats.len(),
+        5,
+        "{:?}",
+        hats.iter().map(|h| h.sample).collect::<Vec<_>>()
+    );
+    for (h, k) in hats.iter().zip(kicks.iter()) {
+        let off = h.sample as i64 - k.sample as i64;
+        assert!(
+            (off - 14_400).abs() < 200,
+            "hat {} after kick {}",
+            h.sample,
+            k.sample
+        );
+        assert_eq!(h.channel, 9);
     }
     // Every note-on has its note-off, and nothing is emitted before the latch or after the stop.
     assert_eq!(
@@ -486,7 +522,7 @@ fn check_output(out: &[Out]) {
         out.iter().map(|e| e.sample).max().unwrap(),
     );
     assert!(lo >= first, "event at {lo} before the first beat");
-    assert!(hi < STOP, "event at {hi} after the transport stopped");
+    assert!(hi <= STOP, "event at {hi} after the transport stopped");
     assert!(
         out.windows(2).all(|w| w[0].sample <= w[1].sample),
         "output not sample-sorted"
@@ -507,7 +543,26 @@ fn check_output(out: &[Out]) {
         "{}",
         kicks[3].velocity
     ); // energy 1.0
-    assert!((hats[0].velocity - 0.425).abs() < 1e-3 && (hats[1].velocity - 0.6).abs() < 1e-3);
+    assert!((hats[0].velocity - 0.425).abs() < 1e-3 && (hats[4].velocity - 0.6).abs() < 1e-3);
+}
+
+/// Replay the log through the offline path and require the plugin's exact output.
+fn check_replay(text: &str) {
+    let r = drumrender::parse_log(text, 48_000.0, 256).expect("log parses");
+    assert!(r.logged.has_tracker, "no beat lines in the log");
+    for block in [256usize, 64, 1000, 7] {
+        let out = drumrender::replay(
+            &r,
+            &drumrender::Opts {
+                block,
+                ..drumrender::Opts::default()
+            },
+        );
+        match drumrender::check(&r, &out) {
+            Ok(n) => assert!(n >= 20, "only {n} notes"),
+            Err(m) => panic!("replay at block {block} differs from the plugin: {m}"),
+        }
+    }
 }
 
 fn check_log(dir: &Path) {
@@ -526,10 +581,16 @@ fn check_log(dir: &Path) {
     let count = |t: &str| text.matches(&format!("\"type\":\"{t}\"")).count();
     assert_eq!(
         (count("note_on"), count("note_off"), count("cc")),
-        (5, 2, 1),
+        (8, 5, 1),
         "{text}"
     );
-    assert_eq!((count("out_note_on"), count("out_note_off")), (8, 8));
+    assert_eq!((count("out_note_on"), count("out_note_off")), (11, 11));
+    assert!(count("beat") >= 6, "{text}");
+    assert!(
+        text.contains("\"state\":\"locked\",\"audible\":true"),
+        "{text}"
+    );
+    assert!(text.contains("\"follow\":0.5,\"swing\":0.6"), "{text}");
     // Roles, sample-accurate input timestamps.
     assert!(
         text.contains("\"channel\":9,\"key\":36,\"velocity\":0.9,\"role\":\"cue\",\"sample\":700,"),
@@ -561,13 +622,14 @@ fn check_log(dir: &Path) {
     );
     // Energy automation was logged.
     assert!(text.contains("\"type\":\"params\",\"energy\":1,"), "{text}");
-    // The log is sample-ordered per type family, and replayable by drumrender.
     assert!(
         text.lines()
             .next()
             .unwrap()
             .contains("\"type\":\"session\"")
     );
+    // Replayable bit-exactly by drumrender.
+    check_replay(&text);
 }
 
 #[test]

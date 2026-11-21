@@ -1,19 +1,18 @@
-//! The clock and the event queue.
+//! The tracker's clock plus a sorted event queue of drum notes.
 //!
 //! Time is in absolute samples (a counter the host wrapper keeps; it never resets). Beats are
-//! quarter notes. `start` fixes a timeline once: bar position `phase` (in beats from the bar
-//! start) corresponds to sample `at_sample`, and one beat is `60 / tempo` seconds from then on.
-//! The host grid is not consulted again. Every event time is computed straight from the beat
-//! number, so the output does not depend on how the host splits the audio into blocks.
+//! quarter notes. `start` hands the host tempo and bar phase to the [`Tracker`] once; from then
+//! on the tracker's own clock (bent toward the player by the onsets fed to `process`) decides
+//! when beats fall. Round 1 pattern: a kick on every audible beat and a closed hat on the
+//! (straight or swung) off-beat. Every event time comes from the tracker's beat times, which
+//! depend only on onset times, so the output does not depend on how the host splits blocks.
 
+use crate::tracker::{BeatInfo, Gains, Onset, Prior, Tracker, TrackerConfig, TrackerEvent};
 use crate::{DRUM_CHANNEL, HAT, KICK};
 
 /// Queue capacity. A block never schedules more than a few events; this bounds it for
 /// pathological block sizes (a whole minute in one block would overflow and count drops).
 pub const CAPACITY: usize = 256;
-
-/// Bar position of the ghost hit, in beats from the bar start (not on any 16th-note grid).
-pub const GHOST_OFFSET_BEATS: f64 = 2.37;
 
 /// Note length in seconds (drum instruments ignore it; hosts want a matching note-off).
 const NOTE_LEN_S: f64 = 0.05;
@@ -30,6 +29,14 @@ pub struct NoteEvent {
     pub velocity: f32,
 }
 
+/// What `process` produces, in time order per kind: tracker events as they happen, then the
+/// block's notes (sorted).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Output {
+    Note(NoteEvent),
+    Track(TrackerEvent),
+}
+
 const EMPTY: NoteEvent = NoteEvent {
     sample: 0,
     on: false,
@@ -38,104 +45,16 @@ const EMPTY: NoteEvent = NoteEvent {
     velocity: 0.0,
 };
 
-#[derive(Clone, Copy, Debug)]
-struct Run {
-    samples_per_beat: f64,
-    bar_beats: f64,
-    /// Sample of bar-beat 0 of the bar that was current at `start`.
-    origin: f64,
-    /// Next kick, as a beat number counted from the latch bar's downbeat.
-    next_kick: u64,
-    /// Next ghost, as a bar number counted from the latch bar.
-    next_ghost: u64,
-    ghost_offset: f64,
-}
-
-pub struct Engine {
+struct Queue {
     sample_rate: f64,
     energy: f32,
-    run: Option<Run>,
-    queue: [NoteEvent; CAPACITY],
+    swing: f64,
+    events: [NoteEvent; CAPACITY],
     len: usize,
     dropped: u64,
 }
 
-impl Engine {
-    pub fn new(sample_rate: f64) -> Self {
-        Self {
-            sample_rate,
-            energy: 0.5,
-            run: None,
-            queue: [EMPTY; CAPACITY],
-            len: 0,
-            dropped: 0,
-        }
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.run.is_some()
-    }
-
-    /// Events that did not fit in the queue since creation.
-    pub fn dropped(&self) -> u64 {
-        self.dropped
-    }
-
-    pub fn set_energy(&mut self, e: f32) {
-        self.energy = if e.is_finite() {
-            e.clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-    }
-
-    /// Latch the clock: at absolute sample `at_sample` the bar position is `phase` beats
-    /// (`0 <= phase < bar_beats`) and the tempo is `tempo_bpm`. Replaces any earlier run.
-    pub fn start(&mut self, at_sample: u64, tempo_bpm: f64, phase: f64, bar_beats: f64) {
-        let tempo = if tempo_bpm.is_finite() && tempo_bpm > 1.0 {
-            tempo_bpm
-        } else {
-            120.0
-        };
-        let bar_beats = if bar_beats.is_finite() && bar_beats >= 1.0 {
-            bar_beats
-        } else {
-            4.0
-        };
-        let phase = if phase.is_finite() {
-            phase.rem_euclid(bar_beats)
-        } else {
-            0.0
-        };
-        let spb = self.sample_rate * 60.0 / tempo;
-        let ghost_offset = GHOST_OFFSET_BEATS.rem_euclid(bar_beats);
-        self.len = 0;
-        self.run = Some(Run {
-            samples_per_beat: spb,
-            bar_beats,
-            origin: at_sample as f64 - phase * spb,
-            next_kick: phase.ceil() as u64,
-            next_ghost: if ghost_offset >= phase { 0 } else { 1 },
-            ghost_offset,
-        });
-    }
-
-    /// Stop at `at_sample`: pending note-ons are dropped, pending note-offs move to
-    /// `at_sample` so nothing is left hanging.
-    pub fn stop(&mut self, at_sample: u64) {
-        self.run = None;
-        let mut w = 0;
-        for r in 0..self.len {
-            let mut e = self.queue[r];
-            if !e.on {
-                e.sample = at_sample;
-                self.queue[w] = e;
-                w += 1;
-            }
-        }
-        self.len = w;
-    }
-
+impl Queue {
     fn push(&mut self, e: NoteEvent) {
         if self.len == CAPACITY {
             self.dropped += 1;
@@ -143,11 +62,11 @@ impl Engine {
         }
         // Stable sorted insert: after every event at the same or an earlier sample.
         let mut i = self.len;
-        while i > 0 && self.queue[i - 1].sample > e.sample {
-            self.queue[i] = self.queue[i - 1];
+        while i > 0 && self.events[i - 1].sample > e.sample {
+            self.events[i] = self.events[i - 1];
             i -= 1;
         }
-        self.queue[i] = e;
+        self.events[i] = e;
         self.len += 1;
     }
 
@@ -170,54 +89,178 @@ impl Engine {
         });
     }
 
-    /// Schedule every hit that starts before `end_sample`.
-    pub fn schedule_until(&mut self, end_sample: u64) {
-        let Some(mut run) = self.run else { return };
-        let end = end_sample as f64;
-        let energy = self.energy;
-        loop {
-            let kick_t = run.origin + run.next_kick as f64 * run.samples_per_beat;
-            let ghost_beat = run.next_ghost as f64 * run.bar_beats + run.ghost_offset;
-            let ghost_t = run.origin + ghost_beat * run.samples_per_beat;
-            if kick_t.min(ghost_t) >= end {
-                break;
-            }
-            if kick_t <= ghost_t {
-                let downbeat = (run.next_kick as f64 % run.bar_beats) == 0.0;
-                let v = 0.5 + 0.45 * energy + if downbeat { 0.05 } else { 0.0 };
-                self.hit(kick_t, KICK, v.min(1.0));
-                run.next_kick += 1;
-            } else {
-                self.hit(ghost_t, HAT, 0.25 + 0.35 * energy);
-                run.next_ghost += 1;
+    fn beat(&mut self, b: &BeatInfo) {
+        if !b.audible {
+            return;
+        }
+        let e = self.energy;
+        let v = 0.5 + 0.45 * e + if b.bar_pos == 0 { 0.05 } else { 0.0 };
+        self.hit(b.sample as f64, KICK, v.min(1.0));
+        let hat = b.sample as f64 + self.swing * b.period_s * self.sample_rate;
+        self.hit(hat, HAT, 0.25 + 0.35 * e);
+    }
+
+    /// Drop pending note-ons and the note-offs that belong to them; move the note-offs of
+    /// notes already playing to `at`.
+    fn flush_ons(&mut self, at: u64) {
+        let len = (NOTE_LEN_S * self.sample_rate).round() as u64;
+        let n = self.len;
+        // Pass 1: every note is an on/off pair `len` apart, so an off whose on is still queued
+        // never sounded; mark it (offs carry velocity 0, the mark is negative).
+        for r in 0..n {
+            let e = self.events[r];
+            if !e.on
+                && self.events[..n].iter().any(|o| {
+                    o.on && o.key == e.key && o.channel == e.channel && o.sample + len == e.sample
+                })
+            {
+                self.events[r].velocity = -1.0;
             }
         }
-        self.run = Some(run);
+        // Pass 2: keep the offs of notes already playing, moved to `at`.
+        let mut w = 0;
+        for r in 0..n {
+            let mut e = self.events[r];
+            if e.on || e.velocity < 0.0 {
+                continue;
+            }
+            e.sample = e.sample.min(at);
+            self.events[w] = e;
+            w += 1;
+        }
+        // Still sorted: offs before `at` keep their order and every later one becomes `at`.
+        self.len = w;
+    }
+}
+
+pub struct Engine {
+    tracker: Tracker,
+    queue: Queue,
+}
+
+impl Engine {
+    pub fn new(sample_rate: f64) -> Self {
+        Self::with_config(sample_rate, TrackerConfig::default())
+    }
+
+    pub fn with_config(sample_rate: f64, cfg: TrackerConfig) -> Self {
+        Self {
+            tracker: Tracker::new(sample_rate, cfg),
+            queue: Queue {
+                sample_rate,
+                energy: 0.5,
+                swing: 0.5,
+                events: [EMPTY; CAPACITY],
+                len: 0,
+                dropped: 0,
+            },
+        }
+    }
+
+    pub fn tracker(&self) -> &Tracker {
+        &self.tracker
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.tracker.is_running()
+    }
+
+    /// Events that did not fit in the queue since creation.
+    pub fn dropped(&self) -> u64 {
+        self.queue.dropped
+    }
+
+    pub fn set_energy(&mut self, e: f32) {
+        self.queue.energy = if e.is_finite() {
+            e.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+    }
+
+    /// Off-beat position of the hat as a fraction of the beat: 0.5 straight, ~0.62 swung.
+    pub fn set_swing(&mut self, s: f32) {
+        self.queue.swing = if s.is_finite() {
+            (s as f64).clamp(0.5, 0.75)
+        } else {
+            0.5
+        };
+    }
+
+    pub fn set_gains(&mut self, g: Gains) {
+        self.tracker.set_gains(g);
+    }
+
+    /// Latch the clock: at absolute sample `at_sample` the bar position is `phase` beats
+    /// (`0 <= phase < bar_beats`) and the host tempo is `tempo_bpm`. Replaces any earlier run.
+    pub fn start(&mut self, at_sample: u64, tempo_bpm: f64, phase: f64, bar_beats: f64) {
+        self.queue.len = 0;
+        self.tracker.start(
+            at_sample,
+            Prior {
+                tempo_bpm,
+                bar_phase: phase,
+                bar_beats,
+            },
+        );
+    }
+
+    /// Start silent with no usable prior; plays once a tempo is induced from the input.
+    pub fn start_lost(&mut self, at_sample: u64, ref_tempo_bpm: f64, bar_beats: f64) {
+        self.queue.len = 0;
+        self.tracker.start_lost(at_sample, ref_tempo_bpm, bar_beats);
+    }
+
+    /// Stop at `at_sample`: pending note-ons are dropped, pending note-offs move to
+    /// `at_sample` so nothing is left hanging.
+    pub fn stop(&mut self, at_sample: u64) {
+        self.tracker.stop();
+        self.queue.flush_ons(at_sample);
     }
 
     /// Upcoming events, sorted by sample.
     pub fn queue(&self) -> &[NoteEvent] {
-        &self.queue[..self.len]
+        &self.queue.events[..self.queue.len]
     }
 
     /// Remove and return the earliest event that starts before `end_sample`.
     pub fn pop_before(&mut self, end_sample: u64) -> Option<NoteEvent> {
-        if self.len == 0 || self.queue[0].sample >= end_sample {
+        let q = &mut self.queue;
+        if q.len == 0 || q.events[0].sample >= end_sample {
             return None;
         }
-        let e = self.queue[0];
-        self.queue.copy_within(1..self.len, 0);
-        self.len -= 1;
+        let e = q.events[0];
+        q.events.copy_within(1..q.len, 0);
+        q.len -= 1;
         Some(e)
     }
 
-    /// Schedule up to the end of the block `[block_start, block_start + len)` and emit its
-    /// events in order.
-    pub fn process(&mut self, block_start: u64, len: usize, mut emit: impl FnMut(NoteEvent)) {
+    /// Process the block `[block_start, block_start + len)`: feed its onsets (sorted by sample,
+    /// all inside the block) to the tracker, schedule the beats that fall in the block, and emit
+    /// tracker events and then the block's notes in order.
+    pub fn process(
+        &mut self,
+        block_start: u64,
+        len: usize,
+        onsets: &[Onset],
+        mut emit: impl FnMut(Output),
+    ) {
         let end = block_start + len as u64;
-        self.schedule_until(end);
+        let Engine { tracker, queue } = self;
+        let mut on_ev = |e: TrackerEvent| {
+            if let TrackerEvent::Beat(b) = &e {
+                queue.beat(b);
+            }
+            emit(Output::Track(e));
+        };
+        for o in onsets {
+            if o.sample >= block_start && o.sample < end {
+                tracker.onset(o, &mut on_ev);
+            }
+        }
+        tracker.advance(end, &mut on_ev);
         while let Some(e) = self.pop_before(end) {
-            emit(e);
+            emit(Output::Note(e));
         }
     }
 }
@@ -225,15 +268,25 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Role;
 
     const SR: f64 = 48_000.0;
 
-    fn collect(e: &mut Engine, total: u64, block: u64) -> Vec<NoteEvent> {
+    fn collect(e: &mut Engine, total: u64, block: u64, onsets: &[Onset]) -> Vec<NoteEvent> {
         let mut out = Vec::new();
         let mut t = 0;
+        let mut k = 0;
         while t < total {
             let n = block.min(total - t);
-            e.process(t, n as usize, |ev| out.push(ev));
+            let k0 = k;
+            while k < onsets.len() && onsets[k].sample < t + n {
+                k += 1;
+            }
+            e.process(t, n as usize, &onsets[k0..k], |ev| {
+                if let Output::Note(n) = ev {
+                    out.push(n)
+                }
+            });
             t += n;
         }
         out
@@ -250,7 +303,7 @@ mod tests {
     fn kicks_land_on_beats_from_phase_zero() {
         let mut e = Engine::new(SR);
         e.start(1000, 120.0, 0.0, 4.0);
-        let v = collect(&mut e, 100_000, 256);
+        let v = collect(&mut e, 100_000, 256, &[]);
         // 120 bpm at 48 kHz: 24000 samples per beat.
         assert_eq!(ons(&v, KICK), vec![1000, 25_000, 49_000, 73_000, 97_000]);
     }
@@ -259,76 +312,125 @@ mod tests {
     fn mid_beat_phase_waits_for_next_beat() {
         let mut e = Engine::new(SR);
         e.start(2560, 120.0, 1.5, 4.0);
-        let v = collect(&mut e, 90_000, 256);
+        let v = collect(&mut e, 90_000, 256, &[]);
         assert_eq!(ons(&v, KICK), vec![14_560, 38_560, 62_560, 86_560]);
     }
 
     #[test]
-    fn ghost_is_off_grid_once_per_bar() {
-        let mut e = Engine::new(SR);
-        e.start(0, 120.0, 0.0, 4.0);
-        let v = collect(&mut e, 200_000, 512);
-        let ghosts = ons(&v, HAT);
-        // Beat 2.37 of each 4-beat bar: 2.37 * 24000 = 56880, then + 96000.
-        assert_eq!(ghosts, vec![56_880, 152_880]);
-        for g in ghosts {
-            let sixteenth = 6000.0;
-            let r = (g as f64 / sixteenth).fract();
-            assert!(r > 0.05 && r < 0.95, "ghost at {g} is on a 16th grid line");
+    fn hat_on_the_off_beat_straight_and_swung() {
+        for (swing, off) in [(0.5f32, 12_000u64), (0.62, 14_880)] {
+            let mut e = Engine::new(SR);
+            e.set_swing(swing);
+            e.start(0, 120.0, 0.0, 4.0);
+            let v = collect(&mut e, 100_000, 512, &[]);
+            let hats = ons(&v, HAT);
+            assert_eq!(
+                &hats[..3],
+                &[off, off + 24_000, off + 48_000],
+                "swing {swing}"
+            );
         }
     }
 
     #[test]
-    fn ghost_already_passed_in_latch_bar_goes_to_next_bar() {
-        let mut e = Engine::new(SR);
-        e.start(0, 120.0, 3.0, 4.0);
-        let v = collect(&mut e, 100_000, 256);
-        // Phase 3.0: kick now; the next ghost is bar 1 beat 2.37 = 3.0 -> 6.37 = 3.37 beats away.
-        assert_eq!(ons(&v, HAT), vec![(3.37f64 * 24_000.0).round() as u64]);
-        assert_eq!(ons(&v, KICK)[0], 0);
-    }
-
-    #[test]
     fn output_is_block_size_invariant() {
+        // With a player: bass on beats slightly behind a 97.3 bpm prior, piano off-beats.
+        let p = 60.0 / 95.0;
+        let mut onsets: Vec<Onset> = (0..40)
+            .flat_map(|k| {
+                let t = 0.2 + k as f64 * p;
+                [
+                    Onset {
+                        sample: (t * SR) as u64,
+                        role: Role::Bass,
+                        key: 40,
+                        velocity: 0.8,
+                    },
+                    Onset {
+                        sample: ((t + 0.62 * p) * SR) as u64,
+                        role: Role::Piano,
+                        key: 64,
+                        velocity: 0.6,
+                    },
+                ]
+            })
+            .collect();
+        onsets.sort_by_key(|o| o.sample);
+        let total = 1_300_000;
         let mut reference = None;
-        for block in [1u64, 17, 64, 512, 4096, 200_000] {
+        for block in [1u64, 17, 64, 512, 4096, 200_000, total] {
             let mut e = Engine::new(SR);
             e.start(333, 97.3, 2.25, 4.0);
-            let v = collect(&mut e, 200_000, block);
+            let v = collect(&mut e, total, block, &onsets);
             match &reference {
                 None => reference = Some(v),
                 Some(r) => assert_eq!(&v, r, "block {block}"),
             }
         }
-        assert!(reference.unwrap().len() > 10);
+        assert!(reference.unwrap().len() > 60);
     }
 
     #[test]
     fn queue_is_sorted_and_offs_follow_ons() {
         let mut e = Engine::new(SR);
         e.start(0, 240.0, 0.0, 4.0);
-        e.schedule_until(100_000);
+        e.process(0, 100_000, &[], |_| {});
+        e.process(100_000, 1, &[], |_| {});
         let q = e.queue();
         assert!(q.windows(2).all(|w| w[0].sample <= w[1].sample));
-        let ons = q.iter().filter(|e| e.on).count();
-        let offs = q.iter().filter(|e| !e.on).count();
-        assert_eq!(ons, offs);
         assert!(q.iter().all(|e| e.channel == 9));
     }
 
     #[test]
     fn nothing_before_start_or_after_stop() {
         let mut e = Engine::new(SR);
-        assert!(collect(&mut e, 50_000, 256).is_empty());
+        assert!(collect(&mut e, 50_000, 256, &[]).is_empty());
         e.start(50_000, 120.0, 0.0, 4.0);
-        e.process(50_000, 256, |_| {});
+        e.process(50_000, 256, &[], |_| {});
         e.stop(60_000);
         let mut after = Vec::new();
-        e.process(60_000, 100_000, |ev| after.push(ev));
+        e.process(60_000, 100_000, &[], |ev| {
+            if let Output::Note(n) = ev {
+                after.push(n)
+            }
+        });
         assert!(after.iter().all(|ev| !ev.on), "{after:?}");
-        assert!(after.iter().all(|ev| ev.sample == 60_000));
+        assert!(after.iter().all(|ev| ev.sample <= 60_000));
         assert!(!e.is_running());
         assert!(e.queue().is_empty());
+    }
+
+    #[test]
+    fn stop_never_leaves_an_orphan_note_off() {
+        // Stop between a kick and its hat, and between a note-on and its note-off: every
+        // emitted note-off pairs with an emitted note-on.
+        for stop in [6_000u64, 12_500, 24_010, 30_000, 37_000] {
+            let mut e = Engine::new(SR);
+            e.start(0, 120.0, 0.0, 4.0);
+            let mut notes = Vec::new();
+            let mut t = 0;
+            while t < stop {
+                let len = 64.min(stop - t);
+                e.process(t, len as usize, &[], |o| {
+                    if let Output::Note(n) = o {
+                        notes.push(n)
+                    }
+                });
+                t += len;
+            }
+            e.stop(stop);
+            e.process(stop, 50_000, &[], |o| {
+                if let Output::Note(n) = o {
+                    notes.push(n)
+                }
+            });
+            for key in [KICK, HAT] {
+                let ons = notes.iter().filter(|n| n.on && n.key == key).count();
+                let offs = notes.iter().filter(|n| !n.on && n.key == key).count();
+                assert_eq!(ons, offs, "stop {stop} key {key}: {notes:?}");
+            }
+            assert!(e.queue().is_empty());
+        }
     }
 
     #[test]
@@ -338,9 +440,12 @@ mod tests {
             e.set_energy(energy);
             e.start(0, 120.0, 1.0, 4.0);
             let mut first = None;
-            e.process(0, 1000, |ev| {
-                if ev.on && first.is_none() {
-                    first = Some(ev.velocity)
+            e.process(0, 1000, &[], |ev| {
+                if let Output::Note(n) = ev
+                    && n.on
+                    && first.is_none()
+                {
+                    first = Some(n.velocity)
                 }
             });
             first.unwrap()
@@ -353,10 +458,14 @@ mod tests {
     fn restart_resets_the_timeline() {
         let mut e = Engine::new(SR);
         e.start(0, 120.0, 0.0, 4.0);
-        e.process(0, 30_000, |_| {});
+        e.process(0, 30_000, &[], |_| {});
         e.start(100_000, 60.0, 0.0, 4.0);
         let mut v = Vec::new();
-        e.process(100_000, 100_000, |ev| v.push(ev));
+        e.process(100_000, 100_000, &[], |ev| {
+            if let Output::Note(n) = ev {
+                v.push(n)
+            }
+        });
         assert_eq!(ons(&v, KICK), vec![100_000, 148_000, 196_000]);
     }
 }

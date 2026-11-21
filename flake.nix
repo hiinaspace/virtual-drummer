@@ -20,6 +20,10 @@
           gcc
           pkg-config
           patchelf
+          # Evaluation harness (eval/): simulator, scoring and plots. Run with
+          # `uv run --no-project --python python3 ...` so the nix-provided packages are used.
+          uv
+          (python3.withPackages (ps: [ ps.numpy ps.matplotlib ps.mido ]))
         ];
       };
     };
