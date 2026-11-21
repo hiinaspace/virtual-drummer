@@ -1,0 +1,9 @@
+repos:
+  - repo: local
+    hooks:
+      - id: persona-lint
+        name: persona-lint (gitleaks + private denylist)
+        entry: persona-lint
+        language: system
+        pass_filenames: false
+        always_run: true

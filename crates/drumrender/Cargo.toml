@@ -1,0 +1,13 @@
+[package]
+name = "drumrender"
+description = "Offline replay of the drummer core over a MIDI file or a plugin input log"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+drummer.workspace = true
+midly = "=0.5.3"
+serde_json = "=1.0.149"

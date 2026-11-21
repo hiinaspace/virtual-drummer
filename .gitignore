@@ -1,0 +1,7 @@
+/target/
+/cache/
+__pycache__/
+.venv/
+*.clap
+.ruff_cache/
+.cc-dev/

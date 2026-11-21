@@ -1,0 +1,10 @@
+[package]
+name = "drummer"
+description = "Virtual drummer core: free-running clock and note scheduling. No audio or plugin dependencies."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
