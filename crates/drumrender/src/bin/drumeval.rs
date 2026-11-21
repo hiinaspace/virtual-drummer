@@ -131,12 +131,12 @@ fn run_tracker(s: &Scenario, cfg: TrackerConfig, gains: Gains, block: u64) -> Ru
         while k < s.onsets.len() && s.onsets[k].sample < end {
             k += 1;
         }
-        e.process(t, (end - t) as usize, &s.onsets[k0..k], |o| match o {
+        e.process(t, (end - t) as usize, &s.onsets[k0..k], &[], |o| match o {
             Output::Track(TrackerEvent::Beat(b)) => run.beats.push(b),
             Output::Track(TrackerEvent::State { sample, from, to }) => {
                 run.states.push((sample, from, to))
             }
-            Output::Note(_) => {}
+            Output::Note(_) | Output::Plan(_) => {}
         });
         t = end;
     }
@@ -248,6 +248,7 @@ fn run_one(line: &Value) -> Result<Value, String> {
                     follow: Some(follow as f32),
                     fixed_gains: Some(gains),
                     tempo_scale,
+                    ..drumrender::Opts::default()
                 },
             );
             Run {

@@ -3,7 +3,9 @@
 //! Shared by the plugin and by `drumrender`, so offline replay does exactly what the plugin
 //! does.
 
-use crate::engine::{Engine, Output};
+use crate::engine::{Engine, Output, Pad};
+use crate::patterns::Style;
+use crate::planner::{CueQuantize, DEFAULT_PAD_NOTES, PlanCtl};
 use crate::tracker::{Gains, Onset, TrackerConfig};
 
 /// What the drummer needs from the host transport, one snapshot per block.
@@ -55,17 +57,50 @@ pub struct Controls {
     pub energy: f32,
     /// 0 = hold my tempo, 1 = follow closely.
     pub follow: f32,
-    /// Hat position in the beat: 0.5 straight .. 0.75.
+    /// Added to the style's own swing ratio (0 = the style's default, up to 0.15).
     pub swing: f32,
+    pub style: Style,
+    /// 2, 4 or 8.
+    pub phrase_bars: u8,
+    pub quantize: CueQuantize,
+    /// Beats of warning a cue needs to get its set-up fill.
+    pub cue_lead: u8,
+    pub break_bars: u8,
+    pub solo_bars: u8,
+    /// Note numbers of the pads on channel 10: Fill, Break, Variant, Solo, Ending, One.
+    pub pad_notes: [u8; 6],
 }
 
 impl Default for Controls {
     fn default() -> Self {
+        let p = PlanCtl::default();
         Controls {
             enabled: true,
             energy: 0.5,
             follow: 0.5,
-            swing: 0.5,
+            swing: 0.0,
+            style: p.style,
+            phrase_bars: p.phrase_bars,
+            quantize: p.quantize,
+            cue_lead: p.lead_beats,
+            break_bars: p.break_bars,
+            solo_bars: p.solo_bars,
+            pad_notes: DEFAULT_PAD_NOTES,
+        }
+    }
+}
+
+impl Controls {
+    pub fn plan(&self) -> PlanCtl {
+        PlanCtl {
+            energy: self.energy,
+            swing_adjust: self.swing,
+            style: self.style,
+            phrase_bars: self.phrase_bars,
+            quantize: self.quantize,
+            lead_beats: self.cue_lead,
+            break_bars: self.break_bars,
+            solo_bars: self.solo_bars,
         }
     }
 }
@@ -101,7 +136,9 @@ impl Drummer {
 
     /// Process one block. When the transport starts running (after pre-roll) the host tempo and
     /// bar phase are read once; after that the transport is only watched for stopping.
-    /// `onsets` are this block's tracking inputs, sorted by sample.
+    /// `onsets` are this block's tracking inputs and `pads` its channel-10 note-ons, each sorted
+    /// by sample.
+    #[allow(clippy::too_many_arguments)]
     pub fn process(
         &mut self,
         snap: &TransportSnap,
@@ -109,6 +146,7 @@ impl Drummer {
         block_start: u64,
         len: usize,
         onsets: &[Onset],
+        pads: &[Pad],
         emit: impl FnMut(Output),
     ) {
         if self.fixed_gains.is_none() && self.last_follow != Some(ctl.follow.to_bits()) {
@@ -124,9 +162,9 @@ impl Drummer {
         } else if !want && self.engine.is_running() {
             self.engine.stop(block_start);
         }
-        self.engine.set_energy(ctl.energy);
-        self.engine.set_swing(ctl.swing);
-        self.engine.process(block_start, len, onsets, emit);
+        self.engine.set_plan_controls(ctl.plan());
+        self.engine.set_pad_notes(ctl.pad_notes);
+        self.engine.process(block_start, len, onsets, pads, emit);
     }
 }
 
@@ -134,7 +172,7 @@ impl Drummer {
 mod tests {
     use super::*;
     use crate::engine::NoteEvent;
-    use crate::{HAT, KICK};
+    use crate::patterns::{KICK, RIDE};
 
     fn playing(pos: f64) -> TransportSnap {
         TransportSnap {
@@ -150,7 +188,7 @@ mod tests {
 
     fn run(d: &mut Drummer, snap: &TransportSnap, start: u64, len: usize) -> Vec<NoteEvent> {
         let mut v = Vec::new();
-        d.process(snap, &Controls::default(), start, len, &[], |e| {
+        d.process(snap, &Controls::default(), start, len, &[], &[], |e| {
             if let Output::Note(n) = e {
                 v.push(n)
             }
@@ -173,6 +211,7 @@ mod tests {
     #[test]
     fn waits_for_preroll_then_latches_once() {
         let mut d = Drummer::new(48_000.0);
+        d.engine.planner_mut().set_feel(false);
         let mut pre = playing(-4.0);
         pre.preroll = Some(true);
         assert!(run(&mut d, &pre, 0, 256).is_empty());
@@ -183,8 +222,8 @@ mod tests {
         assert!(!d.engine.is_running());
         // Pre-roll over: latch at block start with phase 0.
         let v = run(&mut d, &playing(0.0), 512, 256);
-        assert_eq!(v[0].sample, 512);
-        assert_eq!(v[0].key, KICK);
+        assert!(v.iter().all(|e| e.sample >= 512));
+        assert!(v.iter().any(|e| e.sample == 512 && e.key == KICK));
         // The host tempo changing afterwards does not move the clock.
         let mut faster = playing(0.01);
         faster.tempo = Some(200.0);
@@ -192,7 +231,8 @@ mod tests {
             .flat_map(|i| run(&mut d, &faster, 768 + i * 256, 256))
             .filter(|e| e.on && e.key == KICK)
             .collect();
-        assert_eq!(rest[0].sample, 512 + 24_000);
+        // The next kick of the groove is on beat 3 (the host tempo change is ignored).
+        assert_eq!(rest[0].sample, 512 + 48_000);
     }
 
     #[test]
@@ -204,10 +244,10 @@ mod tests {
             enabled: false,
             ..Controls::default()
         };
-        d.process(&playing(0.0), &off, 0, 48_000, &[], |e| v.push(e));
+        d.process(&playing(0.0), &off, 0, 48_000, &[], &[], |e| v.push(e));
         assert!(v.is_empty());
         let v = run(&mut d, &playing(0.0), 48_000, 48_000);
-        assert!(v.iter().any(|e| e.key == HAT || e.key == KICK));
+        assert!(v.iter().any(|e| e.key == RIDE || e.key == KICK));
         let mut stopped = playing(0.0);
         stopped.playing = false;
         let v = run(&mut d, &stopped, 96_000, 96_000);

@@ -10,17 +10,55 @@
 use std::sync::Arc;
 
 use drummer::{
-    Controls, Drummer, NoteEvent as DrumNote, Onset, Output, Role, TrackerEvent, TransportSnap,
-    classify,
+    Controls, CueQuantize, DEFAULT_PAD_NOTES, Drummer, NoteEvent as DrumNote, Onset, Output, Pad,
+    Role, Style, TrackerEvent, TransportSnap, classify,
 };
 use nice_plug::midi::{Channel, Key, VoiceID};
 use nice_plug::prelude::*;
 
 pub mod logger;
-use logger::{InputLogger, Kind, NO_SNAP, NO_TRK, Record, Snap, Trk};
+use logger::{InputLogger, Kind, NO_CTL, NO_SNAP, NO_TRK, Record, Snap, Trk};
 
 /// Onsets kept per block (more are dropped from tracking, still logged).
 const MAX_ONSETS: usize = 512;
+/// Pad presses kept per block.
+const MAX_PADS: usize = 64;
+
+#[derive(Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StyleParam {
+    #[id = "swing"]
+    #[name = "Swing"]
+    Swing,
+    #[id = "bossa"]
+    #[name = "Bossa"]
+    Bossa,
+    #[id = "straight"]
+    #[name = "Straight 8ths"]
+    Straight,
+}
+
+#[derive(Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhraseParam {
+    #[id = "2"]
+    #[name = "2"]
+    Two,
+    #[id = "4"]
+    #[name = "4"]
+    Four,
+    #[id = "8"]
+    #[name = "8"]
+    Eight,
+}
+
+#[derive(Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantizeParam {
+    #[id = "phrase"]
+    #[name = "Phrase"]
+    Phrase,
+    #[id = "bar"]
+    #[name = "Bar"]
+    Bar,
+}
 
 #[derive(Params)]
 pub struct DrummerParams {
@@ -35,9 +73,41 @@ pub struct DrummerParams {
     /// 0 = hold my tempo, 1 = follow the player closely.
     #[id = "follow"]
     pub follow: FloatParam,
-    /// Off-beat hat position: 50 % straight, about 60-67 % swung.
+    /// Extra swing on top of the style's own (Swing style 62 %, the others 50 %).
     #[id = "swing"]
     pub swing: FloatParam,
+    #[id = "style"]
+    pub style: EnumParam<StyleParam>,
+    /// Bars per phrase: cues land on phrase boundaries.
+    #[id = "phrasebars"]
+    pub phrase_bars: EnumParam<PhraseParam>,
+    /// Where a Fill pad plays: in the last bar of the phrase, or the rest of this bar.
+    #[id = "cuequant"]
+    pub quantize: EnumParam<QuantizeParam>,
+    /// Beats of warning a cue needs to get its set-up fill.
+    #[id = "cuelead"]
+    pub cue_lead: IntParam,
+    #[id = "breakbars"]
+    pub break_bars: IntParam,
+    #[id = "solobars"]
+    pub solo_bars: IntParam,
+    /// Pad note numbers (channel 10 note-ons).
+    #[id = "padfill"]
+    pub pad_fill: IntParam,
+    #[id = "padbreak"]
+    pub pad_break: IntParam,
+    #[id = "padvariant"]
+    pub pad_variant: IntParam,
+    #[id = "padsolo"]
+    pub pad_solo: IntParam,
+    #[id = "padending"]
+    pub pad_ending: IntParam,
+    #[id = "padone"]
+    pub pad_one: IntParam,
+}
+
+fn pad_param(name: &'static str, default: u8) -> IntParam {
+    IntParam::new(name, default as i32, IntRange::Linear { min: 0, max: 127 })
 }
 
 impl Default for DrummerParams {
@@ -55,21 +125,34 @@ impl Default for DrummerParams {
                 .with_string_to_value(formatters::s2v_f32_percentage()),
             swing: FloatParam::new(
                 "Swing",
-                0.6,
+                0.0,
                 FloatRange::Linear {
-                    min: 0.5,
-                    max: 0.75,
+                    min: 0.0,
+                    max: 0.15,
                 },
             )
             .with_unit(" %")
             .with_value_to_string(formatters::v2s_f32_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
+            style: EnumParam::new("Style", StyleParam::Swing),
+            phrase_bars: EnumParam::new("Phrase bars", PhraseParam::Four),
+            quantize: EnumParam::new("Cue quantize", QuantizeParam::Phrase),
+            cue_lead: IntParam::new("Cue lead", 2, IntRange::Linear { min: 0, max: 4 })
+                .with_unit(" beats"),
+            break_bars: IntParam::new("Break bars", 4, IntRange::Linear { min: 1, max: 16 }),
+            solo_bars: IntParam::new("Solo bars", 4, IntRange::Linear { min: 1, max: 16 }),
+            pad_fill: pad_param("Pad: Fill", DEFAULT_PAD_NOTES[0]),
+            pad_break: pad_param("Pad: Break", DEFAULT_PAD_NOTES[1]),
+            pad_variant: pad_param("Pad: Variant", DEFAULT_PAD_NOTES[2]),
+            pad_solo: pad_param("Pad: Solo", DEFAULT_PAD_NOTES[3]),
+            pad_ending: pad_param("Pad: Ending", DEFAULT_PAD_NOTES[4]),
+            pad_one: pad_param("Pad: One", DEFAULT_PAD_NOTES[5]),
         }
     }
 }
 
 type LastKey = (bool, u8, i64, i32, i32, bool);
-type LastParams = (u32, u8, bool, u32, u32);
+type LastParams = (u32, u8, bool, u32, u32, [u8; 12]);
 
 const NO_ONSET: Onset = Onset {
     sample: 0,
@@ -89,6 +172,7 @@ pub struct VirtualDrummer {
     last_params: Option<LastParams>,
     logged_any: bool,
     onsets: Box<[Onset; MAX_ONSETS]>,
+    pads: Box<[Pad; MAX_PADS]>,
 }
 
 impl Default for VirtualDrummer {
@@ -104,6 +188,7 @@ impl Default for VirtualDrummer {
             last_params: None,
             logged_any: false,
             onsets: Box::new([NO_ONSET; MAX_ONSETS]),
+            pads: Box::new([Pad { sample: 0, key: 0 }; MAX_PADS]),
         }
     }
 }
@@ -228,6 +313,7 @@ impl Plugin for VirtualDrummer {
             snap: NO_SNAP,
             trk: NO_TRK,
             extra: [0.0; 2],
+            ctl: NO_CTL,
         });
     }
 
@@ -245,7 +331,30 @@ impl Plugin for VirtualDrummer {
         let energy = self.params.energy.value();
         let follow = self.params.follow.value();
         let swing = self.params.swing.value();
+        let p = &self.params;
+        let ctl_bytes: [u8; 12] = [
+            p.style.value().to_index() as u8,
+            match p.phrase_bars.value() {
+                PhraseParam::Two => 2,
+                PhraseParam::Four => 4,
+                PhraseParam::Eight => 8,
+            },
+            match p.quantize.value() {
+                QuantizeParam::Phrase => 0,
+                QuantizeParam::Bar => 1,
+            },
+            p.cue_lead.value().clamp(0, 4) as u8,
+            p.break_bars.value().clamp(1, 16) as u8,
+            p.solo_bars.value().clamp(1, 16) as u8,
+            p.pad_fill.value().clamp(0, 127) as u8,
+            p.pad_break.value().clamp(0, 127) as u8,
+            p.pad_variant.value().clamp(0, 127) as u8,
+            p.pad_solo.value().clamp(0, 127) as u8,
+            p.pad_ending.value().clamp(0, 127) as u8,
+            p.pad_one.value().clamp(0, 127) as u8,
+        ];
         let mut n_onsets = 0usize;
+        let mut n_pads = 0usize;
 
         // Input: classify and log; nothing is forwarded.
         while let Some(ev) = context.next_event() {
@@ -306,6 +415,13 @@ impl Plugin for VirtualDrummer {
                 };
                 n_onsets += 1;
             }
+            if kind == Kind::NoteOn && role == role_code(Role::Cue) && n_pads < MAX_PADS {
+                self.pads[n_pads] = Pad {
+                    sample,
+                    key: number,
+                };
+                n_pads += 1;
+            }
             self.push(Record {
                 kind,
                 channel,
@@ -317,6 +433,7 @@ impl Plugin for VirtualDrummer {
                 snap: NO_SNAP,
                 trk: NO_TRK,
                 extra: [0.0; 2],
+                ctl: NO_CTL,
             });
         }
 
@@ -354,6 +471,7 @@ impl Plugin for VirtualDrummer {
                 snap: s,
                 trk: NO_TRK,
                 extra: [0.0; 2],
+                ctl: NO_CTL,
             });
         }
 
@@ -364,6 +482,7 @@ impl Plugin for VirtualDrummer {
             enabled,
             follow.to_bits(),
             swing.to_bits(),
+            ctl_bytes,
         );
         if Some(cur) != self.last_params && self.logged_any {
             self.last_params = Some(cur);
@@ -378,6 +497,7 @@ impl Plugin for VirtualDrummer {
                 snap: NO_SNAP,
                 trk: NO_TRK,
                 extra: [follow, swing],
+                ctl: ctl_bytes,
             });
         }
 
@@ -386,6 +506,7 @@ impl Plugin for VirtualDrummer {
             drummer,
             logger,
             onsets,
+            pads,
             ..
         } = self;
         let ctl = Controls {
@@ -393,94 +514,120 @@ impl Plugin for VirtualDrummer {
             energy,
             follow,
             swing,
+            style: Style::from_code(ctl_bytes[0]),
+            phrase_bars: ctl_bytes[1],
+            quantize: CueQuantize::from_code(ctl_bytes[2]),
+            cue_lead: ctl_bytes[3],
+            break_bars: ctl_bytes[4],
+            solo_bars: ctl_bytes[5],
+            pad_notes: [
+                ctl_bytes[6],
+                ctl_bytes[7],
+                ctl_bytes[8],
+                ctl_bytes[9],
+                ctl_bytes[10],
+                ctl_bytes[11],
+            ],
         };
         let ons = &onsets[..n_onsets];
-        drummer.process(&snap, &ctl, block_start, n, ons, |out: Output| match out {
-            Output::Note(e) => {
-                let e: DrumNote = e;
-                let timing =
-                    (e.sample.saturating_sub(block_start) as u32).min(n.saturating_sub(1) as u32);
-                let channel = Channel::Number(e.channel);
-                let key = Key::Number(e.key);
-                let ev = if e.on {
-                    NoteEvent::NoteOn {
-                        timing,
-                        voice_id: VoiceID::Wildcard,
-                        channel,
-                        key,
-                        velocity: e.velocity,
+        let pad_ons = &pads[..n_pads];
+        drummer.process(
+            &snap,
+            &ctl,
+            block_start,
+            n,
+            ons,
+            pad_ons,
+            |out: Output| match out {
+                Output::Note(e) => {
+                    let e: DrumNote = e;
+                    let timing = (e.sample.saturating_sub(block_start) as u32)
+                        .min(n.saturating_sub(1) as u32);
+                    let channel = Channel::Number(e.channel);
+                    let key = Key::Number(e.key);
+                    let ev = if e.on {
+                        NoteEvent::NoteOn {
+                            timing,
+                            voice_id: VoiceID::Wildcard,
+                            channel,
+                            key,
+                            velocity: e.velocity,
+                        }
+                    } else {
+                        NoteEvent::NoteOff {
+                            timing,
+                            voice_id: VoiceID::Wildcard,
+                            channel,
+                            key,
+                            velocity: 0.0,
+                        }
+                    };
+                    let _ = context.try_send_event(ev);
+                    if let Some(l) = logger.as_mut() {
+                        l.push(Record {
+                            kind: if e.on {
+                                Kind::OutNoteOn
+                            } else {
+                                Kind::OutNoteOff
+                            },
+                            channel: e.channel,
+                            number: e.key,
+                            value: e.velocity,
+                            role: 0,
+                            sample: block_start + timing as u64,
+                            mono_ns,
+                            snap: NO_SNAP,
+                            trk: NO_TRK,
+                            extra: [0.0; 2],
+                            ctl: NO_CTL,
+                        });
                     }
-                } else {
-                    NoteEvent::NoteOff {
-                        timing,
-                        voice_id: VoiceID::Wildcard,
-                        channel,
-                        key,
-                        velocity: 0.0,
-                    }
-                };
-                let _ = context.try_send_event(ev);
-                if let Some(l) = logger.as_mut() {
+                }
+                Output::Plan(_) => {}
+                Output::Track(t) => {
+                    let Some(l) = logger.as_mut() else { return };
+                    let (kind, sample, trk) = match t {
+                        TrackerEvent::Beat(b) => (
+                            Kind::Beat,
+                            b.sample,
+                            Trk {
+                                index: b.index,
+                                bar_pos: b.bar_pos,
+                                state: b.state.code(),
+                                from: b.state.code(),
+                                audible: b.audible,
+                                period_s: b.period_s,
+                                player_period_s: b.player_period_s,
+                                phase_err_s: b.phase_err_s,
+                                conf: b.confidence,
+                            },
+                        ),
+                        TrackerEvent::State { sample, from, to } => (
+                            Kind::State,
+                            sample,
+                            Trk {
+                                state: to.code(),
+                                from: from.code(),
+                                ..NO_TRK
+                            },
+                        ),
+                    };
                     l.push(Record {
-                        kind: if e.on {
-                            Kind::OutNoteOn
-                        } else {
-                            Kind::OutNoteOff
-                        },
-                        channel: e.channel,
-                        number: e.key,
-                        value: e.velocity,
+                        kind,
+                        channel: 0,
+                        number: 0,
+                        value: 0.0,
                         role: 0,
-                        sample: block_start + timing as u64,
+                        sample,
                         mono_ns,
                         snap: NO_SNAP,
-                        trk: NO_TRK,
+                        trk,
                         extra: [0.0; 2],
+                        ctl: NO_CTL,
                     });
                 }
-            }
-            Output::Track(t) => {
-                let Some(l) = logger.as_mut() else { return };
-                let (kind, sample, trk) = match t {
-                    TrackerEvent::Beat(b) => (
-                        Kind::Beat,
-                        b.sample,
-                        Trk {
-                            index: b.index,
-                            bar_pos: b.bar_pos,
-                            state: b.state.code(),
-                            from: b.state.code(),
-                            audible: b.audible,
-                            period_s: b.period_s,
-                            player_period_s: b.player_period_s,
-                            phase_err_s: b.phase_err_s,
-                            conf: b.confidence,
-                        },
-                    ),
-                    TrackerEvent::State { sample, from, to } => (
-                        Kind::State,
-                        sample,
-                        Trk {
-                            state: to.code(),
-                            from: from.code(),
-                            ..NO_TRK
-                        },
-                    ),
-                };
-                l.push(Record {
-                    kind,
-                    channel: 0,
-                    number: 0,
-                    value: 0.0,
-                    role: 0,
-                    sample,
-                    mono_ns,
-                    snap: NO_SNAP,
-                    trk,
-                    extra: [0.0; 2],
-                });
-            }
-        });
+            },
+        );
 
         self.sample_time += n as u64;
         ProcessStatus::KeepAlive
@@ -500,10 +647,26 @@ impl ClapPlugin for VirtualDrummer {
         context.add_section("Virtual Drummer", |section| {
             section.add_page("Drummer", |page| {
                 page.add_param(&p.energy);
+                page.add_param(&p.style);
+                page.add_param(&p.phrase_bars);
                 page.add_param(&p.follow);
                 page.add_param(&p.swing);
                 page.add_param(&p.split_key);
                 page.add_param(&p.enabled);
+            });
+            section.add_page("Cues", |page| {
+                page.add_param(&p.quantize);
+                page.add_param(&p.cue_lead);
+                page.add_param(&p.break_bars);
+                page.add_param(&p.solo_bars);
+            });
+            section.add_page("Pads", |page| {
+                page.add_param(&p.pad_fill);
+                page.add_param(&p.pad_break);
+                page.add_param(&p.pad_variant);
+                page.add_param(&p.pad_solo);
+                page.add_param(&p.pad_ending);
+                page.add_param(&p.pad_one);
             });
         });
     }

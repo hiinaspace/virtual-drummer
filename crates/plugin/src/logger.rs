@@ -107,7 +107,12 @@ pub struct Record {
     pub trk: Trk,
     /// `Params`: Follow and Swing.
     pub extra: [f32; 2],
+    /// `Params`: style, phrase bars, cue quantize, cue lead, break bars, solo bars, then the six
+    /// pad notes (Fill, Break, Variant, Solo, Ending, One).
+    pub ctl: [u8; 12],
 }
+
+pub const NO_CTL: [u8; 12] = [0; 12];
 
 struct Shared {
     stop: AtomicBool,
@@ -262,11 +267,23 @@ pub fn record_json(r: &Record) -> String {
             r.channel, r.number
         ),
         Kind::Params => format!(
-            "{{\"type\":\"params\",\"energy\":{v},\"split_key\":{},\"enabled\":{},\"follow\":{},\"swing\":{},{tail}}}",
+            "{{\"type\":\"params\",\"energy\":{v},\"split_key\":{},\"enabled\":{},\"follow\":{},\"swing\":{},\"style\":{},\"phrase_bars\":{},\"cue_quantize\":{},\"cue_lead\":{},\"break_bars\":{},\"solo_bars\":{},\"pads\":[{},{},{},{},{},{}],{tail}}}",
             r.number,
             r.channel != 0,
             r.extra[0],
-            r.extra[1]
+            r.extra[1],
+            r.ctl[0],
+            r.ctl[1],
+            r.ctl[2],
+            r.ctl[3],
+            r.ctl[4],
+            r.ctl[5],
+            r.ctl[6],
+            r.ctl[7],
+            r.ctl[8],
+            r.ctl[9],
+            r.ctl[10],
+            r.ctl[11]
         ),
         Kind::Beat => {
             let k = &r.trk;
@@ -406,6 +423,7 @@ mod tests {
             snap: NO_SNAP,
             trk: NO_TRK,
             extra: [0.0; 2],
+            ctl: NO_CTL,
         }
     }
 

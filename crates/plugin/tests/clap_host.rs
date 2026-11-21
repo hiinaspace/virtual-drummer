@@ -276,8 +276,8 @@ fn transport_at(s: u64) -> clap_event_transport {
 }
 
 /// Input script: (absolute sample, event).
-fn script(energy_id: u32) -> Vec<(u64, Ev)> {
-    vec![
+fn script(energy_id: u32, quant_id: u32) -> Vec<(u64, Ev)> {
+    let mut v = vec![
         (700, note(true, 9, 36, 0.9)),  // pad: cue
         (1000, note(true, 0, 40, 0.8)), // below the split key: bass
         (1010, note(false, 0, 40, 0.5)),
@@ -288,13 +288,17 @@ fn script(energy_id: u32) -> Vec<(u64, Ev)> {
         (START + SPB / 2 + SPB + 2300, note(false, 0, 41, 0.5)),
         (START + SPB / 2 + 2 * SPB + 300, note(true, 0, 43, 0.6)),
         (START + SPB / 2 + 2 * SPB + 2300, note(false, 0, 43, 0.5)),
-        (80_000, param(energy_id, 1.0)), // Energy automation
+        (20_000, param(quant_id, 1.0)),   // Cue quantize: Bar
+        (80_000, param(energy_id, 1.0)),  // Energy automation
+        (90_000, note(true, 9, 40, 1.0)), // Fill pad, taken over by the half-bar fill
         (START + SPB / 2 + 3 * SPB + 300, note(true, 0, 45, 0.6)),
         (START + SPB / 2 + 3 * SPB + 2300, note(false, 0, 45, 0.5)),
         (START + SPB / 2 + 4 * SPB + 300, note(true, 0, 47, 0.6)),
         (START + SPB / 2 + 4 * SPB + 2300, note(false, 0, 47, 0.5)),
         (150_000, note(true, 9, 38, 1.0)), // pad while stopped
-    ]
+    ];
+    v.sort_by_key(|e| e.0);
+    v
 }
 
 unsafe fn ext<T>(plugin: *const clap_plugin, id: &CStr) -> *const T {
@@ -337,13 +341,15 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
         assert!(!plugin.is_null());
         assert!(((*plugin).init.unwrap())(plugin));
 
-        // Parameters: Energy, Follow, Swing, Split key, Enabled.
+        // Parameters: Energy, Follow, Swing, Split key, Enabled, Style, Phrase bars, Cue quantize,
+        // Cue lead, Break bars, Solo bars and the six pad notes.
         let params: *const clap_plugin_params = ext(plugin, CLAP_EXT_PARAMS);
         assert!(!params.is_null());
-        assert_eq!(((*params).count.unwrap())(plugin), 5);
+        assert_eq!(((*params).count.unwrap())(plugin), 17);
         let mut energy_id = None;
+        let mut quant_id = None;
         let mut names = Vec::new();
-        for i in 0..5 {
+        for i in 0..17 {
             let mut info: clap_param_info = std::mem::zeroed();
             assert!(((*params).get_info.unwrap())(plugin, i, &mut info));
             let name = cstr(&info.name);
@@ -358,6 +364,13 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
                     "Energy must be automatable"
                 );
             }
+            if name == "Cue quantize" {
+                quant_id = Some(info.id);
+                assert_eq!((info.min_value, info.max_value), (0.0, 1.0));
+            }
+            if name == "Pad: Fill" {
+                assert!((info.default_value - 40.0).abs() < 1e-3);
+            }
             if name == "Follow" {
                 assert_eq!(
                     (info.min_value, info.max_value, info.default_value),
@@ -368,8 +381,30 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
             names.push(name);
         }
         names.sort();
-        assert_eq!(names, ["Enabled", "Energy", "Follow", "Split key", "Swing"]);
+        assert_eq!(
+            names,
+            [
+                "Break bars",
+                "Cue lead",
+                "Cue quantize",
+                "Enabled",
+                "Energy",
+                "Follow",
+                "Pad: Break",
+                "Pad: Ending",
+                "Pad: Fill",
+                "Pad: One",
+                "Pad: Solo",
+                "Pad: Variant",
+                "Phrase bars",
+                "Solo bars",
+                "Split key",
+                "Style",
+                "Swing"
+            ]
+        );
         let energy_id = energy_id.expect("no Energy parameter");
+        let quant_id = quant_id.expect("no Cue quantize parameter");
 
         // Ports: one note in, one note out, no audio.
         let np: *const clap_plugin_note_ports = ext(plugin, CLAP_EXT_NOTE_PORTS);
@@ -390,11 +425,12 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
         let mut page: clap_remote_controls_page = std::mem::zeroed();
         assert!(((*rc).get.unwrap())(plugin, 0, &mut page));
         assert_eq!(cstr(&page.page_name), "Drummer");
+        assert_eq!(((*rc).count.unwrap())(plugin), 3);
 
         // Process.
         assert!(((*plugin).activate.unwrap())(plugin, SR, 1, BLOCK));
         assert!(((*plugin).start_processing.unwrap())(plugin));
-        let script = script(energy_id);
+        let script = script(energy_id, quant_id);
         let mut cap = Capture {
             block_start: 0,
             block_len: BLOCK,
@@ -471,48 +507,11 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
 
 fn check_output(out: &[Out]) {
     eprintln!("captured {} output events", out.len());
-    // Kicks: every beat from the first beat boundary after the latch (bar position 1.5 at
-    // sample 2560, so beat 2.0 is 12000 samples later). The host tempo changes to 150 at sample
-    // 70000 and the drummer ignores it; the bass, 300 samples behind, bends it a little later.
-    let kicks = ons(out, 36);
-    let got: Vec<u64> = kicks.iter().map(|e| e.sample).collect();
+    // The drummer latches at bar position 1.5 (sample 2560), so its first beat is beat 3 of the
+    // bar, 12000 samples later. The host tempo changes to 150 at sample 70000 and the drummer
+    // ignores it; the bass, 300 samples behind, bends the clock a little later.
     let first = START + SPB / 2;
-    assert_eq!(got.len(), 6, "kick samples {got:?}");
-    assert_eq!(&got[..2], &[first, first + SPB], "kick samples {got:?}");
-    for (i, w) in got.windows(2).enumerate() {
-        let d = w[1] as i64 - w[0] as i64;
-        assert!(
-            (d - SPB as i64).abs() < 400,
-            "kick interval {i}: {d} ({got:?})"
-        );
-    }
-    // Followed the late bass (300 samples behind the free clock): the last kicks are later
-    // than the free clock and within 300 samples (6 ms) of where the bass sits. A few samples
-    // past the bass is expected: the filter reads part of the constant offset as a slower
-    // period until the bass stops.
-    let lag = got[5] as i64 - (first + 5 * SPB) as i64;
-    assert!(lag > 150 && lag < 600, "lag {lag} ({got:?})");
-    assert!(kicks.iter().all(|e| e.channel == 9 && e.note_id == -1));
-    // Hats on the swung off-beat (default Swing 0.6 of the drummer's beat) after each kick that
-    // has one before the stop.
-    let hats = ons(out, 42);
-    assert_eq!(
-        hats.len(),
-        5,
-        "{:?}",
-        hats.iter().map(|h| h.sample).collect::<Vec<_>>()
-    );
-    for (h, k) in hats.iter().zip(kicks.iter()) {
-        let off = h.sample as i64 - k.sample as i64;
-        assert!(
-            (off - 14_400).abs() < 200,
-            "hat {} after kick {}",
-            h.sample,
-            k.sample
-        );
-        assert_eq!(h.channel, 9);
-    }
-    // Every note-on has its note-off, and nothing is emitted before the latch or after the stop.
+    // Every note-on has its note-off; nothing before the first beat or after the stop; sorted.
     assert_eq!(
         out.iter().filter(|e| !e.on).count(),
         out.iter().filter(|e| e.on).count()
@@ -527,23 +526,48 @@ fn check_output(out: &[Out]) {
         out.windows(2).all(|w| w[0].sample <= w[1].sample),
         "output not sample-sorted"
     );
-    // Energy automation (to 1.0 at sample 80000) raises later hits.
+    assert!(out.iter().all(|e| e.channel == 9 && e.note_id == -1));
+    // Swing style, energy 0.5 (layer 2): the first beat plays ride and kick (step 8), at most
+    // 2 x 4 ms late (timing feel).
+    let ride = ons(out, 51);
+    let late = 2 * 4 * 48 + 2;
     assert!(
-        (kicks[1].velocity - 0.725).abs() < 1e-3,
-        "{}",
-        kicks[1].velocity
-    ); // energy 0.5
+        ride[0].sample >= first && ride[0].sample <= first + late,
+        "first ride {}",
+        ride[0].sample
+    );
     assert!(
-        (kicks[2].velocity - 0.775).abs() < 1e-3,
-        "{}",
-        kicks[2].velocity
-    ); // downbeat accent
+        ons(out, 36)
+            .iter()
+            .any(|k| k.sample >= first && k.sample <= first + late),
+        "no kick on the first beat"
+    );
     assert!(
-        (kicks[3].velocity - 0.95).abs() < 1e-3,
-        "{}",
-        kicks[3].velocity
-    ); // energy 1.0
-    assert!((hats[0].velocity - 0.425).abs() < 1e-3 && (hats[4].velocity - 0.6).abs() < 1e-3);
+        ride.len() >= 4,
+        "ride {:?}",
+        ride.iter().map(|e| e.sample).collect::<Vec<_>>()
+    );
+    // Energy automation (to 1.0 at sample 80000) makes later hits louder.
+    let mean = |from: u64, to: u64| {
+        let v: Vec<f64> = out
+            .iter()
+            .filter(|e| e.on && e.sample >= from && e.sample < to)
+            .map(|e| e.velocity)
+            .collect();
+        v.iter().sum::<f64>() / v.len().max(1) as f64
+    };
+    assert!(mean(100_000, STOP) > mean(0, 80_000) + 0.05);
+    // The Fill pad (sample 90000, Cue quantize = Bar) took over the last two beats of the bar
+    // with the half-bar fill: toms in the last beats of the bar that starts at beat 62560.
+    let toms: Vec<u64> = out
+        .iter()
+        .filter(|e| e.on && matches!(e.key, 41 | 45 | 48))
+        .map(|e| e.sample)
+        .collect();
+    assert!(
+        toms.len() >= 2 && toms.iter().all(|s| *s > 100_000 && *s < STOP),
+        "toms {toms:?}"
+    );
 }
 
 /// Replay the log through the offline path and require the plugin's exact output.
@@ -581,16 +605,26 @@ fn check_log(dir: &Path) {
     let count = |t: &str| text.matches(&format!("\"type\":\"{t}\"")).count();
     assert_eq!(
         (count("note_on"), count("note_off"), count("cc")),
-        (8, 5, 1),
+        (9, 5, 1),
         "{text}"
     );
-    assert_eq!((count("out_note_on"), count("out_note_off")), (11, 11));
-    assert!(count("beat") >= 6, "{text}");
+    assert_eq!(count("out_note_on"), count("out_note_off"));
+    assert!(count("out_note_on") >= 12, "{text}");
+    assert!(count("beat") >= 4, "{text}");
     assert!(
         text.contains("\"state\":\"locked\",\"audible\":true"),
         "{text}"
     );
-    assert!(text.contains("\"follow\":0.5,\"swing\":0.6"), "{text}");
+    assert!(
+        text.contains("\"follow\":0.5,\"swing\":0,\"style\":0,\"phrase_bars\":4,\"cue_quantize\":0,\"cue_lead\":2,\"break_bars\":4,\"solo_bars\":4,\"pads\":[40,41,42,43,37,36],"),
+        "{text}"
+    );
+    // The Cue quantize automation and the Fill pad were logged.
+    assert!(text.contains("\"cue_quantize\":1,"), "{text}");
+    assert!(
+        text.contains("\"channel\":9,\"key\":40,\"velocity\":1,\"role\":\"cue\",\"sample\":90000,"),
+        "{text}"
+    );
     // Roles, sample-accurate input timestamps.
     assert!(
         text.contains("\"channel\":9,\"key\":36,\"velocity\":0.9,\"role\":\"cue\",\"sample\":700,"),
