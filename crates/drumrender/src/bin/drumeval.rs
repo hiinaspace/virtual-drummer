@@ -94,6 +94,14 @@ fn apply_cfg(cfg: &mut TrackerConfig, over: &Value) -> Result<(), String> {
             "support_full" => cfg.support_full = x,
             "lost_after_search" => cfg.lost_after_search = x as u32,
             "lost_after_erratic" => cfg.lost_after_erratic = x as u32,
+            "lost_after_silence" => cfg.lost_after_silence = x,
+            "ind_octave_cost" => cfg.ind_octave_cost = x,
+            "ind_bassless_cost" => cfg.ind_bassless_cost = x,
+            "ind_agree" => cfg.ind_agree = x as u32,
+            "ind_span_beats" => cfg.ind_span_beats = x,
+            "lock_conf" => cfg.lock_conf = x,
+            "search_conf" => cfg.search_conf = x,
+            "half_suspect" => cfg.half_suspect = x,
             _ => return Err(format!("unknown cfg field {k}")),
         }
     }

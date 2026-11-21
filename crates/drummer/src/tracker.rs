@@ -204,12 +204,25 @@ pub struct TrackerConfig {
     pub lock_conf: f64,
     pub search_conf: f64,
     pub reacq_conf: f64,
-    /// Searching this many beats (silence or weak evidence) gives up.
+    /// Searching this many beats (weak evidence; doubt decays by a quarter per confident
+    /// Locked beat) gives up.
     pub lost_after_search: u32,
     /// Strongly erratic evidence for this many beats gives up.
     pub lost_after_erratic: u32,
+    /// No onset at all for this many drummer beats gives up (the player stopped).
+    pub lost_after_silence: f64,
     /// Allow tempo induction from scratch while Searching / Lost.
     pub induction: bool,
+    /// Induction score cost of a candidate tempo one octave from the host tempo latched at start.
+    pub ind_octave_cost: f64,
+    /// Induction score cost of a beat without a bass note (when there is bass at all).
+    pub ind_bassless_cost: f64,
+    /// Agreeing inductions needed before re-entry...
+    pub ind_agree: u32,
+    /// ...spanning at least this many beats.
+    pub ind_span_beats: f64,
+    /// Share of bass notes half a beat off the clock (EMA) above which the phase is suspect.
+    pub half_suspect: f64,
     /// Allow leaving `Locked` at all (false: never give up; used to prove the harness discriminates).
     pub state_machine: bool,
 }
@@ -236,9 +249,15 @@ impl TrackerConfig {
             lock_conf: 0.6,
             search_conf: 0.35,
             reacq_conf: 0.7,
-            lost_after_search: 16,
+            lost_after_search: 8,
             lost_after_erratic: 4,
+            lost_after_silence: 6.0,
             induction: true,
+            ind_octave_cost: 3.0,
+            ind_bassless_cost: 0.7,
+            ind_agree: 3,
+            ind_span_beats: 2.0,
+            half_suspect: 0.55,
             state_machine: true,
         }
     }
@@ -258,6 +277,12 @@ const GRID_MAX: usize = 100;
 /// Induction looks at this many beats of the candidate period.
 const IND_BEATS: f64 = 8.0;
 const IND_MAX_ANCHORS: usize = 12;
+
+/// Induction match tolerance in beats: a tenth of a beat, but at least 45 ms (fast tempos)
+/// and at most a fifth of a beat.
+fn ind_tol(p: f64) -> f64 {
+    (0.045 / p).clamp(0.1, 0.2)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Ev {
@@ -320,8 +345,19 @@ pub struct Tracker {
     ring_head: usize,
     ring_len: usize,
     last_induction_t: f64,
+    /// Last induced hypothesis (period, phase, when) and how many in a row agreed with it.
+    ind_last: Option<(f64, f64, f64)>,
+    ind_agree: u32,
+    ind_since: f64,
+    ind_stray: bool,
+    /// Share of recent bass notes half a beat off the perceived beat.
+    half_ema: f64,
+    /// Accumulated Searching beats (see `lost_after_search`).
+    doubt: f64,
     /// Reference tempo for octave choice: the host tempo, then the last locked tempo.
     ref_period: f64,
+    /// The host tempo latched at start (period, seconds).
+    host_period: f64,
 }
 
 impl Tracker {
@@ -367,7 +403,14 @@ impl Tracker {
             ring_head: 0,
             ring_len: 0,
             last_induction_t: f64::NEG_INFINITY,
+            ind_last: None,
+            ind_agree: 0,
+            ind_since: 0.0,
+            ind_stray: false,
+            half_ema: 0.0,
+            doubt: 0.0,
             ref_period: 0.5,
+            host_period: 0.5,
         }
     }
 
@@ -417,6 +460,7 @@ impl Tracker {
         self.hits = [(i64::MIN, 0.0); HITS];
         self.nis_ema = 1.0;
         self.miss_ema = 0.0;
+        self.half_ema = 0.0;
         self.instab_ema = 0.0;
         self.search_beats = 0;
         self.erratic_beats = 0;
@@ -425,6 +469,9 @@ impl Tracker {
         self.ring_len = 0;
         self.ring_head = 0;
         self.last_induction_t = f64::NEG_INFINITY;
+        self.ind_last = None;
+        self.ind_agree = 0;
+        self.doubt = 0.0;
         self.erratic = 0.0;
     }
 
@@ -464,6 +511,7 @@ impl Tracker {
         self.bar_origin = 0;
         self.q_at_last_beat = q;
         self.ref_period = q;
+        self.host_period = q;
         // Trust the host at start: full support for the beats "before" the first.
         for i in 1..=8 {
             self.add_hit(first_idx - i, 1.0);
@@ -561,6 +609,9 @@ impl Tracker {
         }
         let from = self.state;
         self.state = to;
+        if matches!(to, TrackState::Lost | TrackState::Reacquiring) {
+            self.doubt = 0.0;
+        }
         self.search_beats = 0;
         self.erratic_beats = 0;
         self.good_beats = 0;
@@ -594,6 +645,9 @@ impl Tracker {
         let e = ((self.nis_ema - 2.5) / 4.0)
             .max((instab - 0.02) / 0.03)
             .max((self.miss_ema - 0.25) / 0.3)
+            // Most bass notes half a beat off: the clock is probably on the off-beat (a
+            // bossa line sits near 0.5, a flipped walking line near 1).
+            .max((self.half_ema - self.cfg.half_suspect) / 0.15)
             .clamp(0.0, 1.0);
         self.erratic = e;
         self.conf = (support / self.cfg.support_full).min(1.0) * (1.0 - e);
@@ -601,14 +655,24 @@ impl Tracker {
             return;
         }
         let c = self.conf;
+        let last = self.last_onset_t[0].max(self.last_onset_t[1]);
+        if self.state.audible() && t - last > self.cfg.lost_after_silence * self.d_period {
+            // The player stopped: do not play on alone.
+            self.set_state(TrackState::Lost, t, emit);
+            return;
+        }
         match self.state {
             TrackState::Locked => {
                 if c < self.cfg.search_conf {
                     self.set_state(TrackState::Searching, t, emit);
+                } else {
+                    // Doubt decays slowly, so flickering in and out of Searching adds up.
+                    self.doubt = (self.doubt - 0.25).max(0.0);
                 }
             }
             TrackState::Searching => {
                 self.search_beats += 1;
+                self.doubt += 1.0;
                 if e >= 0.8 {
                     self.erratic_beats += 1;
                 } else {
@@ -617,13 +681,15 @@ impl Tracker {
                 if c >= self.cfg.lock_conf {
                     self.set_state(TrackState::Locked, t, emit);
                 } else if self.erratic_beats >= self.cfg.lost_after_erratic
-                    || self.search_beats >= self.cfg.lost_after_search
+                    || self.doubt >= self.cfg.lost_after_search as f64
                 {
                     self.set_state(TrackState::Lost, t, emit);
                 }
             }
             TrackState::Lost => {
-                if c >= self.cfg.reacq_conf && e < 0.3 {
+                // With induction on, only an induced hypothesis re-enters (onset()); the
+                // perceived phase may have wandered while Lost.
+                if !self.cfg.induction && c >= self.cfg.reacq_conf && e < 0.3 {
                     self.good_beats += 1;
                 } else {
                     self.good_beats = 0;
@@ -758,14 +824,19 @@ impl Tracker {
                 self.add_hit(n, (w * g).min(1.0));
                 if bass {
                     self.miss_ema += 0.15 * (0.0 - self.miss_ema);
+                    self.half_ema += 0.1 * (0.0 - self.half_ema);
                 }
             } else if bass {
-                // A bass note off the beat: fine on an eighth (bossa pickups, walking skips),
-                // a miss anywhere else.
+                // A bass note off the beat: fine on an eighth (straight or swung: bossa
+                // pickups, walking skips, double-time feel), a miss anywhere else.
                 let f = x.abs();
-                let on_sub = (0.38..=0.5).contains(&f) || (f - 0.25).abs() < 0.06;
+                let half = (0.38..=0.5).contains(&f);
+                let on_sub = half || (f - 1.0 / 3.0).abs() < 0.06 || (f - 0.25).abs() < 0.06;
                 let m = if on_sub { 0.0 } else { 1.0 };
                 self.miss_ema += 0.15 * (m - self.miss_ema);
+                if half {
+                    self.half_ema += 0.1 * (1.0 - self.half_ema);
+                }
             }
         }
 
@@ -780,7 +851,36 @@ impl Tracker {
         {
             self.last_induction_t = t;
             if let Some(h) = self.induce(t) {
-                self.reacquire(h, t, emit);
+                // Erratic playing produces a different "best" tempo every time; a real one
+                // comes back the same. Re-enter only after `ind_agree` agreeing inductions.
+                // A hypothesis must keep predicting: agreeing inductions spanning two beats.
+                let agrees = self.ind_last.is_some_and(|(p0, ph0, t0)| {
+                    let x = (h.phase_t - ph0) / p0;
+                    (h.period / p0 - 1.0).abs() < 0.03
+                        && (x - x.round()).abs() * p0 < 0.04
+                        && t - t0 < 4.0 * p0
+                });
+                // One stray disagreeing induction (often the octave reading) is forgiven.
+                if agrees {
+                    self.ind_agree += 1;
+                    self.ind_stray = false;
+                    self.ind_last = Some((h.period, h.phase_t, t));
+                } else if self.ind_agree >= 2 && !self.ind_stray {
+                    self.ind_stray = true;
+                } else {
+                    self.ind_agree = 1;
+                    self.ind_stray = false;
+                    self.ind_since = t;
+                    self.ind_last = Some((h.period, h.phase_t, t));
+                }
+                if self.ind_agree >= self.cfg.ind_agree
+                    && t - self.ind_since >= self.cfg.ind_span_beats * h.period
+                {
+                    self.ind_agree = 0;
+                    self.ind_stray = false;
+                    self.ind_last = None;
+                    self.reacquire(h, t, emit);
+                }
             }
         }
     }
@@ -790,18 +890,39 @@ impl Tracker {
         (0..self.ring_len).map(move |i| &self.ring[(self.ring_head + RING - 1 - i) % RING])
     }
 
-    /// Score a (period, phase) hypothesis over the events of the last `IND_BEATS` beats.
+    /// Induction looks at the same stretch of time for every candidate period, so slow
+    /// candidates do not win by seeing more events.
+    fn ind_window(&self) -> f64 {
+        (IND_BEATS * self.ref_period).clamp(2.5, 5.0)
+    }
+
+    /// Score a (period, phase) hypothesis over the events of the induction window.
     /// Returns (score, distinct matched beats among the last 8).
     fn score_hyp(&self, now: f64, p: f64, phase_t: f64) -> (f64, u32) {
-        let t0 = now - IND_BEATS * p;
+        let t0 = now - self.ind_window();
+        let tol = ind_tol(p);
         let j_now = ((now - phase_t) / p + 0.1).floor() as i64;
         let mut s = 0.0;
         let mut mask: u32 = 0;
+        let mut bass_mask: u32 = 0;
+        let mut any_bass = false;
         let mut first_back = 0i64;
+        let mut later_bass = f64::INFINITY;
         for e in self.ring_iter() {
             if e.t < t0 {
                 break;
             }
+            any_bass |= e.bass;
+            // Durational accent: a bass note followed by a long gap is more likely on the beat
+            // than one followed by a short one (the pickup into the beat in a bossa or a
+            // straight-eighth bass line). Scales the hit by 0.5..1.
+            let accent = if e.bass {
+                let ioi = later_bass - e.t;
+                later_bass = e.t;
+                (ioi / p).clamp(0.5, 1.0)
+            } else {
+                1.0
+            };
             let x = (e.t - phase_t) / p;
             let j = x.round() as i64;
             let r = x - j as f64;
@@ -809,25 +930,45 @@ impl Tracker {
             if back > first_back {
                 first_back = back;
             }
-            if r.abs() <= 0.1 {
-                s += e.w * (1.0 - (r / 0.1).powi(2));
+            if r.abs() <= tol {
+                // The bass carries the beat; piano chords on the beat count for less, since
+                // straight-eighth comping fits the double tempo just as well.
+                let k = if e.bass { accent } else { 0.5 };
+                s += k * e.w * (1.0 - (r / tol).powi(2));
                 if (0..16).contains(&back) {
                     mask |= 1 << back;
+                    if e.bass {
+                        bass_mask |= 1 << back;
+                    }
                 }
-            } else if e.bass {
+            } else {
+                // Off the beat: an eighth (straight or swung) costs little, anything else
+                // counts against the hypothesis; more for bass.
                 let f = r.abs();
-                if (0.4..=0.5).contains(&f) {
-                    s -= 0.1 * e.w;
-                } else {
-                    s -= 0.3 * e.w;
-                }
+                let sub = 0.5 - f <= 0.6 * tol + 0.04 || (f - 1.0 / 3.0).abs() < 0.6 * tol;
+                let k = match (e.bass, sub) {
+                    (true, true) => 0.1,
+                    (true, false) => 0.3,
+                    (false, true) => 0.0,
+                    (false, false) => 0.15,
+                };
+                s -= k * e.w;
             }
         }
         let span = first_back.clamp(0, 15) as u32;
-        let filled = (mask & ((1u32 << (span + 1)) - 1)).count_ones();
-        let empty = (span + 1).saturating_sub(filled);
+        let all = (1u32 << (span + 1)) - 1;
+        let empty = (span + 1).saturating_sub((mask & all).count_ones());
         s -= 0.35 * empty as f64;
-        s -= 0.4 * (p / self.ref_period).log2().abs();
+        if any_bass {
+            // Beats without a bass note: walking and straight bass sit on every beat, so a
+            // double-tempo reading leaves every other beat bass-less.
+            let bassless = (span + 1).saturating_sub((bass_mask & all).count_ones());
+            s -= self.cfg.ind_bassless_cost * bassless as f64;
+        }
+        // Prior: the host tempo, which S set; a candidate an octave away from it costs
+        // `ind_octave_cost`. (The last played tempo is a worse anchor: one wrong re-entry
+        // would drag the next induction after it.)
+        s -= self.cfg.ind_octave_cost * (p / self.host_period).log2().abs();
         (s, (mask & 0xff).count_ones())
     }
 
@@ -841,7 +982,7 @@ impl Tracker {
         let mut p = self.cfg.min_period_s;
         let mut k = 0;
         while p <= self.cfg.max_period_s && k < GRID_MAX {
-            let t0 = now - IND_BEATS * p;
+            let t0 = now - self.ind_window();
             let has_bass = self.ring_iter().take_while(|e| e.t >= t0).any(|e| e.bass);
             let mut anchors = 0;
             for a in self.ring_iter() {
@@ -870,7 +1011,7 @@ impl Tracker {
         let mut bass_w = 0.0;
         let mut any_bass = false;
         for _ in 0..2 {
-            let t0 = now - IND_BEATS * period;
+            let t0 = now - self.ind_window();
             let (mut sw, mut sj, mut st, mut sjj, mut sjt) = (0.0, 0.0, 0.0, 0.0, 0.0);
             let mut n = 0;
             j_last = i64::MIN;
@@ -884,7 +1025,7 @@ impl Tracker {
                 any_bass |= e.bass;
                 let x = (e.t - phase_t) / period;
                 let j = x.round() as i64;
-                if (x - j as f64).abs() > 0.12 {
+                if (x - j as f64).abs() > 1.2 * ind_tol(period) {
                     continue;
                 }
                 let jf = j as f64;
@@ -922,7 +1063,7 @@ impl Tracker {
                 let x = (e.t - phase_t) / period;
                 let j = x.round() as i64;
                 let r = (x - j as f64) * period;
-                if (x - j as f64).abs() <= 0.12 {
+                if (x - j as f64).abs() <= 1.2 * ind_tol(period) {
                     ss += e.w * r * r;
                 }
             }
@@ -934,7 +1075,7 @@ impl Tracker {
         let (_, matched) = self.score_hyp(now, period, phase_t);
         let recent = phase_t + j_last as f64 * period >= now - 1.5 * period;
         let enough_bass = !any_bass || bass_w >= 2.0;
-        if matched < 5 || rms > (0.035f64).min(0.07 * period) || !recent || !enough_bass {
+        if matched < 6 || rms > (0.030f64).min(0.06 * period) || !recent || !enough_bass {
             return None;
         }
         // Downbeat guess: after a silence the first matched event starts a bar; otherwise the
@@ -983,12 +1124,13 @@ impl Tracker {
             }
             let x = (e.t - h.phase_t) / q;
             let j = x.round() as i64;
-            if (x - j as f64).abs() <= 0.1 {
+            if (x - j as f64).abs() <= ind_tol(q) {
                 self.add_hit(to_idx(j), e.w.min(1.0));
             }
         }
         self.nis_ema = 1.0;
         self.miss_ema = 0.0;
+        self.half_ema = 0.0;
         self.instab_ema = 0.0;
         self.q_at_last_beat = q;
         self.disc_ema = 0.0;
