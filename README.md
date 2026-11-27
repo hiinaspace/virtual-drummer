@@ -145,3 +145,7 @@ performances. It writes `eval/out/report.md`, `results.json` and `plots/`. The t
 (0–9) and the held-out seeds (100–109) are reported separately. Metrics and targets are in
 [docs/eval.md](docs/eval.md).
 
+
+## Licence
+
+MIT OR Apache-2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.
